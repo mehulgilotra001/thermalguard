@@ -1,0 +1,55 @@
+name: build-dmg
+
+# Manual trigger only: no automatic builds on push, to conserve the
+# account's included Actions minutes (GitHub Free, no payment method).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to create the release that carries the DMG
+
+jobs:
+  build:
+    # macos-15 (arm64 runner) cross-compiles for the user's Intel Mac.
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile, self-test, build and verify DMG
+        id: build
+        run: bash scripts/build-dmg.sh
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.dmg_name }}
+          path: ${{ steps.build.outputs.dmg_path }}
+          retention-days: 14
+
+      - name: Upload self-test output
+        uses: actions/upload-artifact@v4
+        with:
+          name: thermalguard-selftest
+          path: ${{ steps.build.outputs.selftest_path }}
+          retention-days: 14
+
+      - name: Create release carrying the DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ steps.build.outputs.version }}" \
+            "${{ steps.build.outputs.dmg_path }}" \
+            "${{ steps.build.outputs.selftest_path }}" \
+            --title "ThermalGuard ${{ steps.build.outputs.dmg_name }}" \
+            --notes "Mount-verified DMG. sha256: ${{ steps.build.outputs.dmg_sha256 }}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## ThermalGuard ${{ steps.build.outputs.dmg_name }}"
+            echo "Verified: compiled, self-test ran on macOS, DMG mounted and contents checked."
+            echo "Not proven here: on-device trigger reliability, sleep/wake and Continue flow on the the target laptop."
+            echo "- sha256: \`${{ steps.build.outputs.dmg_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
