@@ -31,8 +31,8 @@ jobs:
           <key>CFBundleIdentifier</key><string>app.thermalguard.ssdprobe</string>
           <key>CFBundleName</key><string>SSD Probe</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>0.1</string>
-          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>0.2</string>
+          <key>CFBundleVersion</key><string>2</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
@@ -45,7 +45,7 @@ jobs:
       - name: Runtime tests and native UI render
         run: |
           set -euo pipefail
-          'out/SSD Probe.app/Contents/MacOS/SSDProbe' --selftest | tee out/decode-selftest.txt
+          'out/SSD Probe.app/Contents/MacOS/SSDProbe' --selftest | tee out/decode-and-selection-selftest.txt
           'out/SSD Probe.app/Contents/MacOS/SSDProbe' --render-test | tee out/ui-test.txt
           mv ssd-probe-ui.png out/
           set +e
@@ -55,18 +55,18 @@ jobs:
           echo "build_host_probe_exit=$rc" | tee -a out/build-host-read.txt
           test "$rc" = 0 -o "$rc" = 2
           cp ssd-probe.m out/
-          echo 'SSD Probe 0.1, read-only temperature diagnostic. This is not ThermalGuard 0.7 and does not enable a 72 C action. Open SSD Probe.app, wait up to 22 seconds, then use Copy Results and Close. No admin prompt is requested. If macOS blocks the unnotarized app, use only its normal app-specific Privacy and Security approval; do not disable protections. No installer, helper, driver, account or settings changes. The command-line --text mode reads the same data. A missing/error reading is not a cool reading.' > out/READ-ME.txt
-          hdiutil create -volname 'SSD Probe 0.1' -srcfolder out -ov -format UDZO SSD-Probe-0.1.dmg
+          echo 'SSD Probe 0.2, read-only temperature diagnostic. This is not ThermalGuard 0.7 and does not enable a 72 C action. Open SSD Probe.app, wait up to 22 seconds, then use Copy Results and Close. No admin prompt is requested. If macOS blocks the unnotarized app, use only its normal app-specific Privacy and Security approval; do not disable protections. No installer, helper, driver, account or settings changes. The command-line --text mode reads the same data. A missing/error reading is not a cool reading.' > out/READ-ME.txt
+          hdiutil create -volname 'SSD Probe 0.2' -srcfolder out -ov -format UDZO SSD-Probe-0.2.dmg
           mountdir=$(mktemp -d)
-          hdiutil attach -readonly -nobrowse -mountpoint "$mountdir" SSD-Probe-0.1.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountdir" SSD-Probe-0.2.dmg
           test -x "$mountdir/SSD Probe.app/Contents/MacOS/SSDProbe"
           codesign --verify --deep --strict "$mountdir/SSD Probe.app"
           hdiutil detach "$mountdir"
-          shasum -a 256 SSD-Probe-0.1.dmg ssd-probe.m | tee out/SHA256.txt
+          shasum -a 256 SSD-Probe-0.2.dmg ssd-probe.m | tee out/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ssd-probe-0.1
+          name: ssd-probe-0.2
           path: |
-            SSD-Probe-0.1.dmg
+            SSD-Probe-0.2.dmg
             out/
           retention-days: 3
