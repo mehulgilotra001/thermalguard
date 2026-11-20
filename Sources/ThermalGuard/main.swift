@@ -141,8 +141,8 @@ enum Cooldown {
 //
 //  --selftest: read every sensor once, print each result with its source,
 //  and exit. Runs headless (no NSApplication), so CI macOS runners can
-//  execute it as a runtime artifact. Exit 0 when the two core signals are
-//  readable; exit 1 otherwise.
+//  execute it as a runtime artifact. Missing diagnostics are reported rather
+//  than treated as thermal-status trigger failure.
 //
 
 
@@ -179,7 +179,7 @@ enum SelfTest {
         // host difference, not a defect. The user's the target laptop is where core
         // signal readability is verified.
         if reading.xcpmLevel < 0 || reading.cpuSpeedLimit < 0 {
-            print("note=core signals unreadable on this host (expected on Apple Silicon CI runners; Intel target has them)")
+            print("note=diagnostic signals unavailable on this build host; they are not cooling triggers")
         }
         exit(0)
     }
@@ -242,6 +242,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quitItem = NSMenuItem(title: "Quit ThermalGuard", action: #selector(quit),
                                   keyEquivalent: "q")
         quitItem.target = self
+        let caveat = NSMenuItem(title: "System status only. Reliability on this Mac unverified.", action: nil, keyEquivalent: "")
+        caveat.isEnabled = false
+        menu.addItem(caveat)
+        let nominalCaveat = NSMenuItem(title: "Nominal may also mean unsupported, not confirmed cool.", action: nil, keyEquivalent: "")
+        nominalCaveat.isEnabled = false
+        menu.addItem(nominalCaveat)
+        menu.addItem(.separator())
         menu.addItem(checkItem)
         menu.addItem(simItem)
         menu.addItem(.separator())
@@ -304,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .fair: parts.append("fair")
         case .serious: parts.append("SERIOUS")
         case .critical: parts.append("CRITICAL")
-        @unknown default: break
+        @unknown default: parts.insert("TG unknown", at: 0)
         }
         statusItem.button?.title = parts.isEmpty ? "TG" : parts.joined(separator: " ")
     }
@@ -381,10 +388,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func describe(reading r: ThermalReading) -> String {
         var lines: [String] = []
         switch r.thermalState {
-        case .serious, .critical:
-            lines.append("macOS thermal state: \(r.thermalState == .critical ? "critical" : "serious")")
-        default:
-            break
+        case .nominal:
+            lines.append("Reported macOS status: nominal (also returned when unsupported; not proof the laptop is cool)")
+        case .fair: lines.append("Reported macOS status: fair")
+        case .serious: lines.append("Reported macOS status: serious")
+        case .critical: lines.append("Reported macOS status: critical")
+        @unknown default: lines.append("Reported macOS status: unknown; cooling trigger unavailable")
         }
         if r.xcpmLevel >= 0 {
             lines.append("Thermal level: \(r.xcpmLevel) (macOS thermal index, not degrees)")
@@ -392,8 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if r.cpuSpeedLimit >= 0, r.cpuSpeedLimit < 100 {
             lines.append("CPU speed limit: \(r.cpuSpeedLimit)% - macOS is limiting performance")
         }
-        return lines.isEmpty ? "Thermal signals indicate overheating."
-                             : lines.joined(separator: "\n")
+        return lines.joined(separator: "\n")
     }
 
     private func captureAlert(_ alert: NSAlert, name: String) {
