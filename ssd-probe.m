@@ -1,4 +1,4 @@
-// SSD Probe 0.1: one read-only NVMe SMART snapshot. No device writes or power calls.
+// SSD Probe 0.2: one read-only NVMe SMART snapshot. No device writes or power calls.
 // Uses the macOS SDK's public NVMe SMART interface. No third-party headers.
 #import <AppKit/AppKit.h>
 #include <IOKit/IOKitLib.h>
@@ -41,31 +41,68 @@ static NSString *temperature(unsigned k) {
     if (!validKelvin(k)) return [NSString stringWithFormat:@"invalid/unexpected raw %u K; not a usable reading", k];
     return [NSString stringWithFormat:@"%.2f C (raw %u K)", (double)k - 273.15, k];
 }
+// Only a service's OWN capability property qualifies. Never inherit it
+// from a controller/child and then open a different IOService.
+static BOOL ownSMARTCapability(CFTypeRef value) {
+    return value && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
+}
+static BOOL selectionSelftest(void) {
+    // Regression fixture: controller -> SMART child -> non-SMART block driver.
+    // Names are generic, with no actual device IDs or private registry paths.
+    NSArray *nodes = @[
+        @{@"class": @"IONVMeController"},
+        @{@"class": @"IOBlockStorageDevice", @"NVMe SMART Capable": @YES},
+        @{@"class": @"IOBlockStorageDriver"},
+        @{@"class": @"IOBlockStorageDevice", @"NVMe SMART Capable": @NO}
+    ];
+    NSUInteger selected = NSNotFound, count = 0;
+    for (NSUInteger i = 0; i < nodes.count; i++) {
+        CFTypeRef own = (__bridge CFTypeRef)nodes[i][@"NVMe SMART Capable"];
+        if (ownSMARTCapability(own)) { selected = i; count++; }
+    }
+    return count == 1 && selected == 1 &&
+        !ownSMARTCapability(NULL) && !ownSMARTCapability(CFSTR("Yes")) &&
+        !ownSMARTCapability((__bridge CFTypeRef)@1) &&
+        !ownSMARTCapability(kCFBooleanFalse) && ownSMARTCapability(kCFBooleanTrue);
+}
 static BOOL selftest(void) {
     uint8_t a[] = {0x59, 0x01}; // 345 K = 71.85 C, below requested >72 C threshold.
     uint8_t b[] = {0x5a, 0x01}; // 346 K = 72.85 C, above threshold.
     return le16(a) == 345 && le16(b) == 346 &&
       ((double)le16(a) - 273.15 <= 72.0) && ((double)le16(b) - 273.15 > 72.0) &&
-      !validKelvin(0) && !validKelvin(65535) && validKelvin(300);
+      !validKelvin(0) && !validKelvin(65535) && validKelvin(300) && selectionSelftest();
 }
 static NSString *snapshot(int *status) {
-    NSMutableString *out = [NSMutableString stringWithString:@"SSD Probe 0.1\nRead-only snapshot. No sleep, heating, installation or settings changes.\n\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"SSD Probe 0.2\nRead-only snapshot. No sleep, heating, installation or settings changes.\n\n"];
     [out appendFormat:@"Timestamp: %@\n", [NSDate date]];
     [out appendString:@"Source: macOS NVMe SMART health data, not CPU/macOS thermal status.\nComposite temperature is the SSD's own summary, not a guaranteed physical hotspot.\n\n"];
     io_iterator_t it = IO_OBJECT_NULL;
-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IONVMeController"), &it);
-    [out appendFormat:@"Controller enumeration: 0x%08x\n", (unsigned)kr];
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDevice"), &it);
+    [out appendFormat:@"Storage-service enumeration: 0x%08x\n", (unsigned)kr];
     if (kr != KERN_SUCCESS) { *status = 2; return out; }
     unsigned found = 0, good = 0;
     io_service_t service;
     while ((service = IOIteratorNext(it))) {
+        CFTypeRef own = IORegistryEntryCreateCFProperty(service, CFSTR("NVMe SMART Capable"), kCFAllocatorDefault, 0);
+        BOOL eligible = ownSMARTCapability(own);
+        if (own) CFRelease(own);
+        if (!eligible) { IOObjectRelease(service); continue; }
         found++;
-        [out appendFormat:@"\nController %u\n", found];
-        CFTypeRef model = IORegistryEntryCreateCFProperty(service, CFSTR("Model Number"), kCFAllocatorDefault, 0);
-        if (model) {
-            if (CFGetTypeID(model) == CFStringGetTypeID()) [out appendFormat:@"Model: %@\n", (__bridge NSString *)model];
-            CFRelease(model);
+        io_name_t serviceClass = {0};
+        kern_return_t classStatus = IOObjectGetClass(service, serviceClass);
+        [out appendFormat:@"\nSMART-capable storage service %u\n", found];
+        [out appendFormat:@"Selected service class: %s (status 0x%08x)\n", serviceClass, (unsigned)classStatus];
+        [out appendString:@"Own NVMe SMART Capable property: true\n"];
+        CFTypeRef characteristics = IORegistryEntryCreateCFProperty(service, CFSTR("Device Characteristics"), kCFAllocatorDefault, 0);
+        if (characteristics && CFGetTypeID(characteristics) == CFDictionaryGetTypeID()) {
+            CFTypeRef model = CFDictionaryGetValue((CFDictionaryRef)characteristics, CFSTR("Product Name"));
+            if (model && CFGetTypeID(model) == CFStringGetTypeID()) [out appendFormat:@"Model: %@\n", (__bridge NSString *)model];
         }
+        if (characteristics) CFRelease(characteristics);
+        CFTypeRef pluginTypes = IORegistryEntryCreateCFProperty(service, CFSTR("IOCFPlugInTypes"), kCFAllocatorDefault, 0);
+        BOOL hasPlugin = pluginTypes && CFGetTypeID(pluginTypes) == CFDictionaryGetTypeID() && CFDictionaryGetCount((CFDictionaryRef)pluginTypes) > 0;
+        [out appendFormat:@"Own plug-in mapping dictionary present: %@\n", hasPlugin ? @"yes" : @"no"];
+        if (pluginTypes) CFRelease(pluginTypes);
         IOCFPlugInInterface **plugin = NULL;
         IONVMeSMARTInterface **smart = NULL;
         SInt32 score = 0;
@@ -99,7 +136,7 @@ static NSString *snapshot(int *status) {
         IOObjectRelease(service);
     }
     IOObjectRelease(it);
-    [out appendFormat:@"\nControllers found: %u; usable composite readings: %u\n", found, good];
+    [out appendFormat:@"\nSMART-capable storage services found: %u; usable composite readings: %u\n", found, good];
     [out appendString:@"No readings are treated as zero C or as proof of cooling when unavailable.\nThis probe does not enable monitoring or a 72 C action.\n"];
     *status = good ? 0 : 2;
     return out;
@@ -107,7 +144,7 @@ static NSString *snapshot(int *status) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc > 1 && strcmp(argv[1], "--selftest") == 0) {
-            BOOL ok = selftest(); puts(ok ? "decode-selftest=PASS" : "decode-selftest=FAIL"); return ok ? 0 : 1;
+            BOOL ok = selftest(); puts(ok ? "decode-and-service-selection-selftest=PASS" : "decode-and-service-selection-selftest=FAIL"); return ok ? 0 : 1;
         }
         // Native reads are isolated so a sensor stall becomes a visible error.
         BOOL textMode = argc > 1 && strcmp(argv[1], "--text") == 0;
@@ -115,7 +152,7 @@ int main(int argc, const char **argv) {
         if (textMode) alarm(20);
         BOOL renderTest = argc > 1 && strcmp(argv[1], "--render-test") == 0;
         int status = 2;
-        NSString *report = renderTest ? @"SYNTHETIC UI TEST, not a measured temperature\n\nController 1\nModel: Example SSD\nComposite SSD temperature: 71.85 C (raw 345 K)\nComposite raw bytes [1,2]: 59 01 (little-endian Kelvin)\nTemperature sensor 1: not reported (raw 0 K)\n\nNo monitoring or cooling action enabled." : (textMode ? snapshot(&status) : isolatedSnapshot());
+        NSString *report = renderTest ? @"SYNTHETIC UI TEST, not a measured temperature\n\nSMART-capable storage service 1\nSelected service class: IOBlockStorageDevice\nOwn NVMe SMART Capable property: true\nModel: Example SSD\nComposite SSD temperature: 71.85 C (raw 345 K)\nComposite raw bytes [1,2]: 59 01 (little-endian Kelvin)\nTemperature sensor 1: not reported (raw 0 K)\n\nNo monitoring or cooling action enabled." : (textMode ? snapshot(&status) : isolatedSnapshot());
         alarm(0);
         if (argc > 1 && strcmp(argv[1], "--text") == 0) { puts(report.UTF8String); return status; }
         [NSApplication sharedApplication];
