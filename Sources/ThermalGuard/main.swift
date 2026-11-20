@@ -15,23 +15,12 @@ import IOKit
 //  - cpuSpeedLimit: IOPMrootDomain "CPU_Speed_Limit", 0...100. Below 100 means
 //    macOS is actively limiting CPU speed. Causes include heat AND power
 //    limits, so it is not by itself proof of overheating.
-//  - batteryTempRaw: raw "Temperature" value from the SmartBattery registry
-//    entry. UNITS UNVERIFIED on this machine - ACPI smart batteries classically
-//    report tenths of Kelvin, while some VirtualSMC setups report centi-
-//    degrees; 2931 raw is 293.1 K (~20 C) in one reading and 29.31 C in the
-//    other. Until the provider and units are verified on-device this value is
-//    diagnostics-only: never converted, never displayed as degrees, never a
-//    trigger.
-//  - thermalState: ProcessInfo.thermalState, Apple's documented assessment
-//    (nominal/fair/serious/critical). Polling plus thermalStateDidChange
-//    observation. A nominal value alone never triggers anything; if the state
-//    is unsupported and stuck at nominal on this machine, the independent
-//    xcpm+speed-limit path remains as detection - and on-device load testing
-//    must show which signals actually move.
-//
-//  No CPU die Celsius exists on this machine through built-in tools: root
-//  powermetrics captured an empty SMC sensors section (thermalprobe2,
-//  2026-11-20).
+//  - batteryTempRaw: diagnostics only. Provider units unverified; never
+//    converted or used as a trigger.
+//  - thermalState: the ONLY trigger, serious or critical. Unsupported
+//    hardware can return nominal permanently. Nominal is not proof of cooling.
+//  On-device checks returned no CPU Celsius reading. This does not establish
+//  that every possible sensor interface is unavailable.
 
 
 struct ThermalReading {
@@ -109,52 +98,39 @@ enum Sensors {
 
 
 enum CooldownResult {
-    case scheduled            // wake confirmed, sleep was issued
-    case scheduleFailed       // prompt cancelled or pmset failed; NOT sleeping
+    case requested
+    case failed(String)
 }
 
 enum Cooldown {
-
-    /// Schedule a one-shot wake `minutes` from now, then put the Mac to sleep.
-    /// Returns without sleeping when the wake could not be scheduled.
     static func sleepWithWake(minutes: Int) -> CooldownResult {
-        guard let wakeDate = Calendar.current.date(byAdding: .minute,
-                                                   value: minutes, to: Date()) else {
-            return .scheduleFailed
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "MM/dd/yy HH:mm:ss"
-        let when = formatter.string(from: wakeDate)
-
-        // One admin prompt. `when` is generated above, never user input.
-        let schedule = "do shell script \"pmset schedule wakeorpoweron '\(when)'\" " +
-                       "with administrator privileges"
-        guard runAppleScript(schedule) else {
-            return .scheduleFailed
-        }
-
-        // Unprivileged sleep via System Events.
-        _ = runAppleScript("tell application \"System Events\" to sleep")
-        return .scheduled
-    }
-
-    /// Run an AppleScript, returning true only on a zero exit status.
-    /// A cancelled admin prompt exits non-zero, which callers treat as
-    /// "not authorized", never as success.
-    @discardableResult
-    private static func runAppleScript(_ source: String) -> Bool {
+        guard minutes == 10 else { return .failed("Unsupported duration. Nothing changed.") }
+        // Static command only. Date is computed AFTER authentication, so time
+        // spent answering the password prompt does not shorten the interval.
+        // No user data, shell-eval, persistent helper or settings changes.
+        let command = "when=$(/bin/date -v+10M '+%m/%d/%y %H:%M:%S') || exit 1; " +
+            "/usr/bin/pmset schedule wakeorpoweron \"$when\" com.mehul.thermalguard || exit 1; " +
+            "echo WAKE_SCHEDULED; /usr/bin/pmset sleepnow"
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"" + escaped + "\" with administrator privileges"
         let process = Process()
+        let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", source]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = output
         do {
             try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return process.terminationStatus == 0
+            if process.terminationStatus == 0 { return .requested }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return .failed(text.contains("WAKE_SCHEDULED")
+                ? "A wake was scheduled, but the sleep request failed. The wake may remain scheduled for about 10 minutes from authorization."
+                : "The request was cancelled or failed. Sleep was not confirmed. A wake event may remain if scheduling succeeded before the failure.")
         } catch {
-            return false
+            return .failed("Could not start the sleep request. Nothing changed.")
         }
     }
 }
@@ -228,15 +204,7 @@ enum SelfTest {
 //
 
 
-// MARK: - Thresholds
-//
-// PENDING USER CHOICE (gate: no arbitrary warn level without the user's
-// choice; selection happens after the on-device diagnostic thermalprobe2
-// shows which sensors actually exist on his machine). The evaluation rule
-// is code-complete; only the numbers and the primary signal are awaiting
-// that decision. Until then the conservative placeholder only triggers on
-// the strongest combined evidence.
-
+// Approved trigger: macOS serious/critical status only.
 struct Thresholds {
     /// The ONLY overheating trigger: macOS's documented thermal state
     /// reaching serious/critical. This exact trigger is what the user was
@@ -252,6 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var thermalObserver: NSObjectProtocol?
+    private var uiTestIndex = 0
+    private let uiTestMode = CommandLine.arguments.contains("--ui-selftest")
     private var dialogShowing = false
     private var snoozedUntil: Date?
     private let thresholds = Thresholds()
@@ -277,14 +248,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
         statusItem.menu = menu
 
+        if uiTestMode {
+            DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
+            return
+        }
         timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) {
             [weak self] _ in self?.evaluate()
         }
-        // React immediately when the system's thermal state changes, instead
-        // of waiting up to one poll interval.
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(checkNow),
-            name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        // Apple delivers notifications on a global queue. AppKit stays main.
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil,
+            queue: .main) { [weak self] _ in self?.evaluate() }
         evaluate()
     }
 
@@ -326,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if r.xcpmLevel >= 0 { parts.append("L\(r.xcpmLevel)") }
         if r.cpuSpeedLimit >= 0 { parts.append("\(r.cpuSpeedLimit)%") }
         switch r.thermalState {
-        case .nominal: break
+        case .nominal: parts.insert("TG nominal*", at: 0)
         case .fair: parts.append("fair")
         case .serious: parts.append("SERIOUS")
         case .critical: parts.append("CRITICAL")
@@ -343,14 +317,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.messageText = simulated ? "TEST: simulated overheating"
-                                      : "Your laptop is overheating"
+                                      : "macOS reports elevated thermal conditions"
         var body = describe(reading: r)
         if simulated {
             body = "This is a simulation to preview the alert and buttons. " +
                    "Nothing will sleep, no wake will be scheduled, and no " +
                    "password will be asked, whichever button you pick.\n\n" + body
         } else {
-            body += "\n\nSleeping for 10 minutes lets it cool down. It will wake on its own."
+            body += "\n\nSleep requests a wake about 10 minutes later. Earlier scheduled wakes, the lid, power state and firmware may affect waking. Save your work first."
         }
         alert.informativeText = body
         alert.alertStyle = simulated ? .warning : .critical
@@ -358,7 +332,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Continue")
 
         NSApp.activate(ignoringOtherApps: true)
+        if uiTestMode {
+            alert.window.center()
+            let captureTimer = Timer(timeInterval: 1.0, repeats: false) { _ in
+                self.captureAlert(alert, name: "simulation-\(self.uiTestIndex)")
+                alert.buttons[self.uiTestIndex].performClick(nil)
+            }
+            RunLoop.main.add(captureTimer, forMode: .common)
+        }
         let response = alert.runModal()
+        if uiTestMode {
+            let expected: NSApplication.ModalResponse = uiTestIndex == 0 ? .alertFirstButtonReturn : .alertSecondButtonReturn
+            guard response == expected else { print("UI_RESPONSE_FAILED"); exit(1) }
+            print("UI_BUTTON_\(uiTestIndex)_PASS_NO_SLEEP")
+            uiTestIndex += 1
+            if uiTestIndex < 2 {
+                DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
+            } else {
+                print("UI_SELFTEST_DONE_NO_SLEEP")
+                exit(0)
+            }
+            return
+        }
 
         if simulated {
             if response == .alertFirstButtonReturn {
@@ -371,12 +366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if response == .alertFirstButtonReturn {
             switch Cooldown.sleepWithWake(minutes: 10) {
-            case .scheduled:
-                break // asleep; nothing more to do
-            case .scheduleFailed:
-                showNotice(title: "Sleep cancelled",
-                           text: "The wake could not be scheduled (the admin prompt " +
-                                 "was cancelled or failed), so the Mac was NOT put to sleep.")
+            case .requested:
+                snoozedUntil = Date().addingTimeInterval(60)
+            case .failed(let detail):
+                snoozedUntil = Date().addingTimeInterval(60)
+                showNotice(title: "Sleep not confirmed", text: detail)
             }
         } else {
             // Continue: snooze warnings for 10 minutes.
@@ -400,6 +394,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return lines.isEmpty ? "Thermal signals indicate overheating."
                              : lines.joined(separator: "\n")
+    }
+
+    private func captureAlert(_ alert: NSAlert, name: String) {
+        guard let view = alert.window.contentView,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            print("UI_CAPTURE_FAILED"); exit(1)
+        }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+        let directory = ProcessInfo.processInfo.environment["TG_UI_DIR"] ?? "/tmp"
+        do { try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png")) }
+        catch { print("UI_CAPTURE_WRITE_FAILED"); exit(1) }
     }
 
     private func showNotice(title: String, text: String) {
