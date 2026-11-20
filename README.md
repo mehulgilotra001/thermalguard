@@ -8,7 +8,7 @@ Open the disk image and copy ThermalGuard to Applications. Launch it, then use i
 
 Choose "Simulate Overheating (Test)" to preview the warning. Both buttons in that clearly marked simulation are harmless: no password, wake scheduling or actual sleep.
 
-In real use the only trigger is macOS reporting serious or critical thermal status. "Sleep 10 Minutes" asks for administrator authorization, adds a one-shot wake about ten minutes later, then requests sleep. "Continue" postpones warnings for ten minutes. Save your work before sleeping. Existing scheduled events are not cancelled or changed.
+In real use the only trigger is macOS reporting serious or critical thermal status. "Sleep 10 Minutes" asks for administrator authorization, adds a one-shot wake about ten minutes later, then requests sleep. "Continue" postpones warnings for ten minutes; it does not cool the device. Save your work before sleeping. Existing scheduled events are not cancelled or changed.
 
 The wake time is a request, not a guarantee. Earlier scheduled wakes, lid position, power and firmware may change the result. Actual sleep/wake on this the target laptop has not been tested. A failed sleep request can leave the added wake scheduled; failures are reported rather than called success.
 
