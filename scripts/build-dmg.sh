@@ -11,7 +11,7 @@
 # "Simulate Overheating (Test)" flow first (never sleeps).
 set -euo pipefail
 
-VERSION="0.6"
+VERSION="0.7"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/Sources/ThermalGuard"
 WORK="${RUNNER_TEMP:-/tmp}/thermalguard-build"
@@ -30,6 +30,8 @@ mkdir -p "$APP/Contents/MacOS" "$STAGE" "$MOUNT"
 
 # 1. Compile for the user's Intel Mac from the (arm64) runner.
 log "compiling Swift source (x86_64)"
+uname -m
+sw_vers
 swiftc -O -whole-module-optimization \
   -target x86_64-apple-macosx13.0 \
   -framework AppKit -framework IOKit -framework Foundation \
