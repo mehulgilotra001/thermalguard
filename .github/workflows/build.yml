@@ -35,6 +35,15 @@ jobs:
           path: ${{ steps.build.outputs.selftest_path }}
           retention-days: 14
 
+      - name: Upload UI verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-ui-verification
+          path: |
+            ${{ steps.build.outputs.ui_path }}
+            ${{ steps.build.outputs.ui_log }}
+          retention-days: 7
+
       - name: Create release carrying the DMG
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -42,6 +51,8 @@ jobs:
           gh release create "v${{ steps.build.outputs.version }}" \
             "${{ steps.build.outputs.dmg_path }}" \
             "${{ steps.build.outputs.selftest_path }}" \
+            "${{ steps.build.outputs.ui_path }}"/*.png \
+            "${{ steps.build.outputs.ui_log }}" \
             --title "ThermalGuard ${{ steps.build.outputs.dmg_name }}" \
             --notes "Mount-verified DMG. sha256: ${{ steps.build.outputs.dmg_sha256 }}"
 
