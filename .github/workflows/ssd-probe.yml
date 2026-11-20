@@ -41,7 +41,7 @@ jobs:
           codesign --force --sign - 'out/SSD Probe.app'
           codesign --verify --deep --strict 'out/SSD Probe.app'
           file 'out/SSD Probe.app/Contents/MacOS/SSDProbe' | tee out/architecture.txt
-          lipo -verify_arch x86_64 arm64 'out/SSD Probe.app/Contents/MacOS/SSDProbe'
+          lipo 'out/SSD Probe.app/Contents/MacOS/SSDProbe' -verify_arch x86_64 arm64
       - name: Runtime tests and native UI render
         run: |
           set -euo pipefail
