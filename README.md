@@ -1,28 +1,31 @@
-# ThermalGuard
+# ThermalGuard test build
 
-Private. Native macOS menu-bar app for the target Intel laptop (macOS 13+, x86_64).
+Native menu-bar app for macOS 13 or later, Intel. Uses macOS system thermal status, not measured CPU temperature.
 
-Watches the laptop's thermal state once a minute (and on every macOS thermal-state change). On overheating it shows a dialog: **Sleep 10 Minutes** (schedules a one-shot wake and sleeps, one admin prompt) or **Continue** (snoozes warnings 10 minutes). A **Simulate Overheating (Test)** menu item previews the exact dialog and buttons with a clear TEST marker - nothing sleeps, no wake is scheduled, no password is asked.
+## Use
 
-## Detection
+Open the disk image and copy ThermalGuard to Applications. Launch it, then use its menu-bar item. No background service, login item, EFI change or added driver is installed. Quit stops monitoring.
 
-The only trigger is macOS's documented thermal state (`ProcessInfo.thermalState`) reaching **serious** or **critical** - the system's own assessment, pending the user's approval of exactly this. Reliability on this specific laptop is unverified (a unsupported hardware exposes no temperature sensors, so whether the state leaves nominal under heat is unknown until real use); the app makes no protection claim beyond what testing shows, and a nominal reading alone never triggers anything.
+Choose "Simulate Overheating (Test)" to preview the warning. Both buttons in that clearly marked simulation are harmless: no password, wake scheduling or actual sleep.
 
-## Signals (diagnostic display only - never triggers)
+In real use the only trigger is macOS reporting serious or critical thermal status. "Sleep 10 Minutes" asks for administrator authorization, adds a one-shot wake about ten minutes later, then requests sleep. "Continue" postpones warnings for ten minutes. Save your work before sleeping. Existing scheduled events are not cancelled or changed.
 
-- `machdep.xcpm.cpu_thermal_level` - XCPM thermal index. Not a temperature; undocumented scale, can exceed 100. Not established overheating detection.
-- `CPU_Speed_Limit` - 100 means no limiting; below 100 macOS is throttling (heat or power - multi-cause).
-- Battery `Temperature` raw value - units unverified on this machine (tenths of Kelvin vs centi-degrees); shown in `--selftest` only, never converted to degrees.
-- No CPU temperature reading was returned by any check (root powermetrics captured an empty SMC sensors section, 2026-11-20).
+The wake time is a request, not a guarantee. Earlier scheduled wakes, lid position, power and firmware may change the result. Actual sleep/wake on this the target laptop has not been tested. A failed sleep request can leave the added wake scheduled; failures are reported rather than called success.
 
-## Privilege model
+## Important limitation
 
-Everything is unprivileged and read-only except one action: `pmset schedule wakeorpoweron` behind a single admin prompt when the user picks Sleep. The app never cancels existing scheduled events. Sleep itself goes through System Events (no privileges).
+Apple says unsupported or unknown thermal awareness always reports nominal. This app cannot distinguish that from a genuinely nominal condition. Reliability on this unsupported hardware is unverified. A nominal display is not proof the laptop is cool, and this test build is not a safety device. Existing checks returned no CPU temperature reading. No stress test is needed or performed.
 
-## Build
+Other displayed values (L = undocumented thermal index, % = CPU speed limit) are diagnostic only, not temperature and never triggers. Battery raw data is not converted or displayed as degrees.
 
-`bash scripts/build-dmg.sh` on any Mac (or the GitHub Actions `build-dmg` workflow, manual trigger). Compiles for x86_64, ad-hoc signs, runs a headless `--selftest`, creates the DMG, mounts it and checks contents. CI verification proves compile + runtime-on-runner + packaging; on-device behavior is verified on the the target laptop itself.
+## Verification
 
-## Status
+The native build checks compilation, ad-hoc signature, read-only diagnostics, both harmless simulated alert buttons, actual AppKit alert rendering, and mounting the resulting disk image. None proves real sensor reliability or physical sleep/wake on this the target laptop. Ad-hoc signing is not Apple notarization; macOS may block an unnotarized downloaded app. Do not disable Gatekeeper system-wide.
 
-Sensor layer finalized pending the user's approval of the thermal-state trigger. Not yet pushed or built.
+## Sources
+
+Apple thermal awareness semantics, including unsupported nominal behavior:
+https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/RespondToThermalStateChanges.html
+
+Apple pmset manual:
+https://github.com/apple-oss-distributions/PowerManagement/blob/main/pmset/pmset.1
