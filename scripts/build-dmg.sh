@@ -11,7 +11,7 @@
 # "Simulate Overheating (Test)" flow first (never sleeps).
 set -euo pipefail
 
-VERSION="0.5"
+VERSION="0.6"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/Sources/ThermalGuard"
 WORK="${RUNNER_TEMP:-/tmp}/thermalguard-build"
@@ -62,6 +62,21 @@ cat "$SELFTEST"
 grep -q 'SELFTEST_DONE' "$SELFTEST" \
   || fail "self-test did not complete (exit $ST_STATUS)"
 
+# Native UI smoke test: render actual AppKit alert views and exercise both
+# simulated buttons. Never invoke cooldown or request system sleep here.
+mkdir -p "$WORK/ui"
+TG_UI_DIR="$WORK/ui" "$APP/Contents/MacOS/ThermalGuard" --ui-selftest > "$WORK/ui-test.txt" 2>&1 &
+UI_PID=$!
+(sleep 30; kill "$UI_PID" 2>/dev/null || true) &
+WATCHDOG=$!
+if wait "$UI_PID"; then UI_STATUS=0; else UI_STATUS=$?; fi
+kill "$WATCHDOG" 2>/dev/null || true
+wait "$WATCHDOG" 2>/dev/null || true
+cat "$WORK/ui-test.txt"
+[ "$UI_STATUS" -eq 0 ] || fail "UI test failed (exit $UI_STATUS)"
+grep -q UI_SELFTEST_DONE_NO_SLEEP "$WORK/ui-test.txt" || fail "UI test incomplete"
+[ -s "$WORK/ui/simulation-0.png" ] && [ -s "$WORK/ui/simulation-1.png" ] || fail "UI pixels missing"
+
 # 3. Package and mount-verify the DMG.
 log "creating $DMG_NAME"
 cp -R "$APP" "$STAGE/"
@@ -97,3 +112,6 @@ log "sha256: $HASH"
   echo "dmg_sha256=$HASH"
   echo "selftest_path=$SELFTEST"
 } >> "$GITHUB_OUTPUT"
+
+echo "ui_path=$WORK/ui" >> "$GITHUB_OUTPUT"
+echo "ui_log=$WORK/ui-test.txt" >> "$GITHUB_OUTPUT"
