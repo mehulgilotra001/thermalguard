@@ -11,7 +11,7 @@
 # "Simulate Overheating (Test)" flow first (never sleeps).
 set -euo pipefail
 
-VERSION="0.7"
+VERSION="0.8"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/Sources/ThermalGuard"
 WORK="${RUNNER_TEMP:-/tmp}/thermalguard-build"
@@ -28,14 +28,24 @@ fail() { printf '[build] FAIL: %s\n' "$*" >&2; exit 1; }
 rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$STAGE" "$MOUNT"
 
+# 0. Unit tests for temperature decoding (native arch of the runner).
+log "running temperature unit tests"
+swiftc "$SRC_DIR/Temperature.swift" "$REPO_ROOT/Tests/TemperatureTests/main.swift" \
+  -o "$WORK/temperature-tests" || fail "test build failed"
+"$WORK/temperature-tests" || fail "temperature unit tests failed"
+
 # 1. Compile for the user's Intel Mac from the (arm64) runner.
-log "compiling Swift source (x86_64)"
+log "compiling C sensor bridge and Swift source (x86_64)"
 uname -m
 sw_vers
+xcrun clang -O2 -Wall -Wextra -target x86_64-apple-macosx13.0 \
+  -c "$SRC_DIR/SensorBridge.c" -o "$WORK/SensorBridge.o" \
+  || fail "clang failed"
 swiftc -O -whole-module-optimization \
   -target x86_64-apple-macosx13.0 \
+  -import-objc-header "$SRC_DIR/SensorBridge.h" \
   -framework AppKit -framework IOKit -framework Foundation \
-  "$SRC_DIR/main.swift" \
+  "$SRC_DIR/Temperature.swift" "$SRC_DIR/main.swift" "$WORK/SensorBridge.o" \
   -o "$APP/Contents/MacOS/ThermalGuard" \
   || fail "swiftc failed"
 
@@ -82,6 +92,7 @@ grep -q UI_SELFTEST_DONE_NO_SLEEP "$WORK/ui-test.txt" || fail "UI test incomplet
 # 3. Package and mount-verify the DMG.
 log "creating $DMG_NAME"
 cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"   # drag-to-install target
 cp "$REPO_ROOT/README.md" "$STAGE/README.txt"
 hdiutil create -volname "ThermalGuard" -srcfolder "$STAGE" -ov -format UDZO "$OUT" >/dev/null \
   || fail "hdiutil create failed"
@@ -98,6 +109,7 @@ trap 'hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true' EXIT
 plutil -lint "$MOUNT/ThermalGuard.app/Contents/Info.plist" >/dev/null \
   || fail "mounted Info.plist invalid"
 [ -f "$MOUNT/README.txt" ] || fail "mounted README missing"
+[ -L "$MOUNT/Applications" ] || fail "mounted Applications shortcut missing"
 
 hdiutil detach "$MOUNT" >/dev/null || fail "detach failed"
 trap - EXIT

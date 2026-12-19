@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import IOKit
+import IOKit.pwr_mgt
+import ServiceManagement
 
 //
 //  Sensors.swift
@@ -19,8 +21,9 @@ import IOKit
 //    converted or used as a trigger.
 //  - thermalState: the ONLY trigger, serious or critical. Unsupported
 //    hardware can return nominal permanently. Nominal is not proof of cooling.
-//  On-device checks returned no CPU Celsius reading. This does not establish
-//  that every possible sensor interface is unavailable.
+//  Measured temperatures (SSD via NVMe SMART, CPU via SMC when published)
+//  are read by readTemperatures() and decoded in Temperature.swift. They are
+//  displayed, never triggers.
 
 
 struct ThermalReading {
@@ -48,6 +51,15 @@ enum Sensors {
     // MARK: - CPU_Speed_Limit (IOKit IOPMrootDomain, no privileges)
 
     static func readCPUSpeedLimit() -> Int? {
+        // pmset -g therm reads this through IOPMCopyCPUPowerStatus; the
+        // IOPMrootDomain registry property is not published on every Mac
+        // (absent on the target laptop), so it is only the fallback.
+        var status: Unmanaged<CFDictionary>?
+        if IOPMCopyCPUPowerStatus(&status) == kIOReturnSuccess,
+           let dict = status?.takeRetainedValue() as? [String: Any],
+           let limit = dict[kIOPMCPUPowerLimitProcessorSpeedKey] as? Int {
+            return limit
+        }
         let entry = IOServiceGetMatchingService(kIOMainPortDefault,
                                                 IOServiceNameMatching("IOPMrootDomain"))
         guard entry != IO_OBJECT_NULL else { return nil }
@@ -72,6 +84,64 @@ enum Sensors {
         // Deliberately NOT converted to degrees: provider units (tenths of
         // Kelvin vs centi-degrees) are unverified on this machine.
         return prop?.takeRetainedValue() as? Int
+    }
+
+    // MARK: - Measured temperatures (SensorBridge.c, decoded in Temperature.swift)
+
+    static func readCPUTemperature() -> (celsius: Double, key: String)? {
+        for key in TemperatureDecode.cpuKeys {
+            var value = TGSMCValue()
+            guard tg_smc_read(key, &value) == 0 else { continue }
+            let type = fourCC(value.dataType)
+            let size = min(Int(value.dataSize), 32)
+            let bytes = withUnsafeBytes(of: value.bytes) { Array($0.prefix(size)) }
+            if let c = TemperatureDecode.celsius(smcType: type, bytes: bytes) { return (c, key) }
+        }
+        return nil
+    }
+
+    static func readSSDTemperature() -> (celsius: Double, model: String)? {
+        var drives = [TGNVMeTemp](repeating: TGNVMeTemp(), count: 4)
+        let n = tg_nvme_temperatures(&drives, Int32(drives.count))
+        guard n > 0 else { return nil }
+        // Hottest drive with a valid reading.
+        var best: (celsius: Double, model: String)?
+        for drive in drives.prefix(Int(n)) {
+            guard let c = TemperatureDecode.celsius(nvmeKelvin: Int(drive.kelvin)) else { continue }
+            let model = withUnsafeBytes(of: drive.model) { raw in
+                String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if best == nil || c > best!.celsius { best = (c, model) }
+        }
+        return best
+    }
+
+    /// Can take a moment (NVMe SMART); call off the main thread in the app.
+    static func readTemperatures() -> Temperatures {
+        let cpu = readCPUTemperature()
+        let ssd = readSSDTemperature()
+        return Temperatures(cpuC: cpu?.celsius, cpuKey: cpu?.key,
+                            ssdC: ssd?.celsius, ssdModel: ssd?.model, readAt: Date())
+    }
+
+    private static func fourCC(_ v: UInt32) -> String {
+        let chars = [v >> 24, v >> 16, v >> 8, v].map { Character(UnicodeScalar(UInt8($0 & 0xFF))) }
+        return String(chars)
+    }
+
+    // MARK: - CPU usage (host tick counters, no privileges)
+
+    static func readCPUTicks() -> CPUTicks? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        let t = info.cpu_ticks
+        return CPUTicks(user: UInt64(t.0), system: UInt64(t.1), idle: UInt64(t.2), nice: UInt64(t.3))
     }
 
     // MARK: - Combined reading
@@ -162,6 +232,17 @@ enum SelfTest {
         print("xcpm_level=\(reading.xcpmLevel)")
         print("cpu_speed_limit=\(reading.cpuSpeedLimit)")
         print("thermal_state=\(thermalStateName(reading.thermalState))")
+        let temps = Sensors.readTemperatures()
+        if let c = temps.cpuC {
+            print(String(format: "cpu_temp_c=%.2f (SMC %@)", c, temps.cpuKey ?? "?"))
+        } else {
+            print("cpu_temp_c=unavailable (no SMC CPU temperature key)")
+        }
+        if let s = temps.ssdC {
+            print(String(format: "ssd_temp_c=%.2f (NVMe SMART, %@)", s, temps.ssdModel ?? ""))
+        } else {
+            print("ssd_temp_c=unavailable")
+        }
 
         // sysctls available on this Mac (diagnostic context for CI artifacts):
         for name in ["machdep.xcpm.gpu_thermal_level",
@@ -184,7 +265,7 @@ enum SelfTest {
         exit(0)
     }
 
-    private static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
+    static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
         switch state {
         case .nominal: return "nominal"
         case .fair: return "fair"
@@ -204,16 +285,37 @@ enum SelfTest {
 //
 
 
-// Approved trigger: macOS serious/critical status only.
-struct Thresholds {
-    /// The ONLY overheating trigger: macOS's documented thermal state
-    /// reaching serious/critical. This exact trigger is what the user was
-    /// asked to approve; nothing else fires without separate grounding and
-    /// approval. xcpm level and CPU_Speed_Limit are DIAGNOSTIC-ONLY
-    /// (displayed, never triggers): the index scale is undocumented and
-    /// speed limiting has non-thermal causes, so neither is established
-    /// overheating detection.
-    var useSystemThermalState: Bool = true
+// Approved triggers (owner, 2026-12-19): macOS serious/critical status, or the
+// SSD above 72 C for two readings in a row (CooldownTrigger, Temperature.swift).
+// xcpm level and CPU_Speed_Limit stay DIAGNOSTIC-ONLY: the index scale is
+// undocumented and speed limiting has non-thermal causes.
+
+/// Start at login through ServiceManagement (macOS 13+): a real login item,
+/// shown in System Settings > General > Login Items. No launchctl, no plist.
+enum LoginItem {
+    private static let optOutKey = "loginItemTurnedOffByUser"
+
+    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
+    static var needsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+    static var userOptedOut: Bool {
+        get { UserDefaults.standard.bool(forKey: optOutKey) }
+        set { UserDefaults.standard.set(newValue, forKey: optOutKey) }
+    }
+
+    static func registerAtLaunchIfWanted() -> String? {
+        guard LoginItemPolicy.shouldRegisterAtLaunch(userOptedOut: userOptedOut,
+                                                     alreadyEnabled: isEnabled) else { return nil }
+        do { try SMAppService.mainApp.register(); return nil }
+        catch { return error.localizedDescription }
+    }
+
+    static func set(_ on: Bool) -> String? {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            userOptedOut = !on
+            return nil
+        } catch { return error.localizedDescription }
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -225,8 +327,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let uiTestMode = CommandLine.arguments.contains("--ui-selftest")
     private var dialogShowing = false
     private var snoozedUntil: Date?
-    private let thresholds = Thresholds()
+    private var trigger = CooldownTrigger()
+    private var lastTicks: CPUTicks?
+    private var cpuUsage: Double?
+    private var diagItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var loginMenuItem: NSMenuItem!
     private let pollInterval: TimeInterval = 60
+    // Temperatures are read off the main thread: an NVMe SMART read that
+    // stalls must not freeze the menu or the alert. One read at a time.
+    private let sensorQueue = DispatchQueue(label: "thermalguard.temperatures", qos: .utility)
+    private var temperatureReadInFlight = false
+    private var lastTemperatures: Temperatures?
+    private var tempItems: [NSMenuItem] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -242,23 +354,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quitItem = NSMenuItem(title: "Quit ThermalGuard", action: #selector(quit),
                                   keyEquivalent: "q")
         quitItem.target = self
-        let caveat = NSMenuItem(title: "System status only. Reliability on this Mac unverified.", action: nil, keyEquivalent: "")
-        caveat.isEnabled = false
-        menu.addItem(caveat)
-        let nominalCaveat = NSMenuItem(title: "Nominal may also mean unsupported, not confirmed cool.", action: nil, keyEquivalent: "")
-        nominalCaveat.isEnabled = false
-        menu.addItem(nominalCaveat)
+        for _ in 0..<2 {
+            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            tempItems.append(item)
+            menu.addItem(item)
+        }
+        diagItem.isEnabled = false
+        menu.addItem(diagItem)
+        let rule = NSMenuItem(title: "Cooldown offered when the SSD stays above 72 °C or macOS reports serious heat.", action: nil, keyEquivalent: "")
+        rule.isEnabled = false
+        menu.addItem(rule)
         menu.addItem(.separator())
         menu.addItem(checkItem)
         menu.addItem(simItem)
+        loginMenuItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        loginMenuItem.target = self
+        menu.addItem(loginMenuItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
         statusItem.menu = menu
 
         if uiTestMode {
+            lastTemperatures = Sensors.readTemperatures()
             DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
             return
         }
+        if let problem = LoginItem.registerAtLaunchIfWanted() {
+            NSLog("ThermalGuard: start at login not set up: %@", problem)
+        }
+        refreshLoginItem()
+        lastTicks = Sensors.readCPUTicks()
         timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) {
             [weak self] _ in self?.evaluate()
         }
@@ -270,6 +396,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkNow() { evaluate() }
+
+    @objc private func toggleLogin() {
+        if let problem = LoginItem.set(!LoginItem.isEnabled) {
+            showNotice(title: "Start at Login not changed", text: problem)
+        }
+        refreshLoginItem()
+    }
+
+    private func refreshLoginItem() {
+        loginMenuItem?.state = LoginItem.isEnabled ? .on : .off
+        loginMenuItem?.title = LoginItem.needsApproval
+            ? "Start at Login (approve in System Settings > Login Items)" : "Start at Login"
+    }
     @objc private func quit() { NSApp.terminate(nil) }
 
     /// Manual simulated flow: shows the real dialog with a clear TEST marker.
@@ -281,50 +420,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Evaluation
 
-    private func isOverheating(_ r: ThermalReading) -> Bool {
-        // Single approved trigger: the system's documented thermal state
-        // reaching serious/critical. Nominal/fair never trigger. There is
-        // deliberately no fallback on the diagnostic signals - an unreadable
-        // or stuck thermal state must not be "fixed" by inventing detection
-        // from values that are not established overheating evidence.
-        guard thresholds.useSystemThermalState else { return false }
-        return r.thermalState == .serious || r.thermalState == .critical
-    }
-
     private func evaluate() {
+        if let now = Sensors.readCPUTicks() {
+            if let before = lastTicks { cpuUsage = CPUUsage.busyPercent(from: before, to: now) }
+            lastTicks = now
+        }
         let reading = Sensors.read()
         updateStatus(reading)
+        refreshLoginItem()
+        refreshTemperatures()
+        considerCooldown(reading)
+    }
 
+    /// Offers the cooldown when a trigger holds, unless snoozed or already showing.
+    private func considerCooldown(_ reading: ThermalReading) {
         guard !dialogShowing else { return }
         if let until = snoozedUntil, Date() < until { return }
-        guard isOverheating(reading) else { return }
+        guard let reason = trigger.reason(thermalState: reading.thermalState,
+                                          ssdC: currentTemperatures()?.ssdC) else { return }
+        presentOverheatDialog(reading, simulated: false, reason: reason)
+    }
 
-        presentOverheatDialog(reading, simulated: false)
+    private func refreshTemperatures() {
+        guard !temperatureReadInFlight else { return }
+        temperatureReadInFlight = true
+        sensorQueue.async {
+            let temps = Sensors.readTemperatures()
+            DispatchQueue.main.async {
+                self.temperatureReadInFlight = false
+                self.lastTemperatures = temps
+                self.trigger.recordSSD(temps.ssdC)
+                let reading = Sensors.read()
+                self.updateStatus(reading)
+                self.considerCooldown(reading)
+            }
+        }
+    }
+
+    /// Latest temperatures, or nil once older than three polls (e.g. a stalled read).
+    private func currentTemperatures() -> Temperatures? {
+        guard let t = lastTemperatures,
+              TemperatureDecode.isFresh(t, now: Date(), maxAge: pollInterval * 3) else { return nil }
+        return t
     }
 
     private func updateStatus(_ r: ThermalReading) {
-        var parts: [String] = []
-        if r.xcpmLevel >= 0 { parts.append("L\(r.xcpmLevel)") }
-        if r.cpuSpeedLimit >= 0 { parts.append("\(r.cpuSpeedLimit)%") }
+        let temps = currentTemperatures()
+        for (item, line) in zip(tempItems, TemperatureDecode.describe(temps)) { item.title = line }
+        var parts: [String] = [TemperatureDecode.menuBarText(temps, cpuUsage: cpuUsage)]
         switch r.thermalState {
-        case .nominal: parts.insert("TG nominal*", at: 0)
-        case .fair: parts.append("fair")
         case .serious: parts.append("SERIOUS")
         case .critical: parts.append("CRITICAL")
-        @unknown default: parts.insert("TG unknown", at: 0)
+        default: break
         }
-        statusItem.button?.title = parts.isEmpty ? "TG" : parts.joined(separator: " ")
+        statusItem.button?.title = parts.joined(separator: " ")
+        var diag: [String] = ["macOS status: \(SelfTest.thermalStateName(r.thermalState))"]
+        if let u = cpuUsage { diag.append("CPU usage \(Int(u.rounded()))%") }
+        if r.cpuSpeedLimit >= 0 { diag.append("speed limit \(r.cpuSpeedLimit)%") }
+        if r.xcpmLevel >= 0 { diag.append("XCPM level \(r.xcpmLevel)") }
+        diagItem.title = diag.joined(separator: " · ")
     }
 
     // MARK: - Dialog
 
-    private func presentOverheatDialog(_ r: ThermalReading, simulated: Bool) {
+    private func presentOverheatDialog(_ r: ThermalReading, simulated: Bool,
+                                       reason: CooldownReason? = nil) {
         dialogShowing = true
         defer { dialogShowing = false }
 
         let alert = NSAlert()
-        alert.messageText = simulated ? "TEST: simulated overheating"
-                                      : "macOS reports elevated thermal conditions"
+        switch (simulated, reason) {
+        case (true, _): alert.messageText = "TEST: simulated overheating"
+        case (false, .ssdHot(let c)?):
+            alert.messageText = String(format: "SSD is hot: %.0f °C (above 72 °C)", c)
+        default: alert.messageText = "macOS reports elevated thermal conditions"
+        }
         var body = describe(reading: r)
         if simulated {
             body = "This is a simulation to preview the alert and buttons. " +
@@ -386,7 +556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func describe(reading r: ThermalReading) -> String {
-        var lines: [String] = []
+        var lines: [String] = TemperatureDecode.describe(currentTemperatures())
         switch r.thermalState {
         case .nominal:
             lines.append("Reported macOS status: nominal (also returned when unsupported; not proof the laptop is cool)")
