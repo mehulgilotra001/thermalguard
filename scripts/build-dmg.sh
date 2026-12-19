@@ -1,17 +1,19 @@
 #!/bin/bash
-# build-dmg.sh - Compile ThermalGuard (Swift, x86_64), package a verified DMG.
+# build-dmg.sh - Compile ThermalGuard (Swift + one Objective-C reader, x86_64),
+# package a verified DMG.
 #
-# Runs on the GitHub Actions macOS runner. Verification levels are kept
-# separate and each failure fails the build:
-#   1. compile           - swiftc must build with no errors
-#   2. self-test         - the compiled binary runs and reads core signals
-#   3. packaging         - hdiutil create + mount + contents check
-# Levels 1-3 do NOT prove on-device behavior (sleep/Continue/trigger) on the
-# user's the target laptop; that verification happens on his machine, with the built-in
-# "Simulate Overheating (Test)" flow first (never sleeps).
+# Runs on the GitHub Actions macOS runner. Verification levels stay separate
+# and each failure fails the build:
+#   1. compile       - clang and swiftc must both build with no errors
+#   2. self-test     - the compiled binary reads every signal and the SSD
+#                      temperature path, and prints its decode fixtures
+#   3. UI test       - renders the cooling panel and the notice, no sleep
+#   4. packaging     - hdiutil create + mount + contents check
+# Levels 1-4 do NOT prove on-device behavior on the target laptop; the
+# temperature that matters is read from the SSD's own SMART data there.
 set -euo pipefail
 
-VERSION="0.7"
+VERSION="0.8"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/Sources/ThermalGuard"
 WORK="${RUNNER_TEMP:-/tmp}/thermalguard-build"
@@ -21,6 +23,7 @@ MOUNT="$WORK/mnt"
 DMG_NAME="ThermalGuard-${VERSION}.dmg"
 OUT="$WORK/$DMG_NAME"
 SELFTEST="$WORK/selftest.txt"
+OBJ="$WORK/NVMeSmart.o"
 
 log() { printf '[build] %s\n' "$*"; }
 fail() { printf '[build] FAIL: %s\n' "$*" >&2; exit 1; }
@@ -28,14 +31,23 @@ fail() { printf '[build] FAIL: %s\n' "$*" >&2; exit 1; }
 rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$STAGE" "$MOUNT"
 
-# 1. Compile for the user's Intel Mac from the (arm64) runner.
-log "compiling Swift source (x86_64)"
+log "compiling the NVMe SMART reader (Objective-C, x86_64)"
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+xcrun --sdk macosx clang -c -fobjc-arc -O2 \
+  -target x86_64-apple-macosx13.0 \
+  -isysroot "$SDK_PATH" \
+  -o "$OBJ" "$SRC_DIR/NVMeSmart.m" \
+  || fail "clang failed"
+
+log "compiling the Swift app (x86_64) and linking the reader"
 uname -m
 sw_vers
 swiftc -O -whole-module-optimization \
   -target x86_64-apple-macosx13.0 \
+  -import-objc-header "$SRC_DIR/ThermalGuard-Bridging-Header.h" \
+  -Xcc -I"$SRC_DIR" \
   -framework AppKit -framework IOKit -framework Foundation \
-  "$SRC_DIR/main.swift" \
+  "$SRC_DIR/main.swift" "$OBJ" \
   -o "$APP/Contents/MacOS/ThermalGuard" \
   || fail "swiftc failed"
 
@@ -44,17 +56,14 @@ plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Inf
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "Info.plist invalid"
 chmod +x "$APP/Contents/MacOS/ThermalGuard"
 
-# Ad-hoc sign so Gatekeeper treats it consistently (no paid dev account).
 log "ad-hoc codesign"
 codesign --force --sign - "$APP" || fail "codesign failed"
 codesign --verify --deep --strict "$APP" || fail "codesign verify failed"
 
-# 2. Runtime self-test on the runner (native artifact, headless).
-#    Pass criterion is completion (SELFTEST_DONE printed): the binary ran
-#    and its sensor code paths executed on macOS. Exit code is NOT the
-#    criterion - xcpm sysctls are Intel-only, so core signals may read as
-#    unavailable on the arm64 runner; that is a host difference, and the
-#    output below records exactly what was readable.
+# 2. Runtime self-test. The pass criterion is completion (SELFTEST_DONE): the
+#    binary ran and every sensor path executed on real macOS. On an Apple
+#    Silicon runner the Intel-only diagnostics read as unavailable; the SSD
+#    temperature line records exactly what the NVMe SMART path returned there.
 log "running self-test artifact"
 set +e
 "$APP/Contents/MacOS/ThermalGuard" --selftest > "$SELFTEST" 2>&1
@@ -63,13 +72,15 @@ set -e
 cat "$SELFTEST"
 grep -q 'SELFTEST_DONE' "$SELFTEST" \
   || fail "self-test did not complete (exit $ST_STATUS)"
+grep -q 'smart_decode_selftest=PASS' "$SELFTEST" \
+  || fail "SMART decode/selection fixtures failed"
 
-# Native UI smoke test: render actual AppKit alert views and exercise both
-# simulated buttons. Never invoke cooldown or request system sleep here.
+# 3. Native UI smoke test: render the real cooling panel and the real notice,
+#    click through both, never request display or system sleep.
 mkdir -p "$WORK/ui"
 TG_UI_DIR="$WORK/ui" "$APP/Contents/MacOS/ThermalGuard" --ui-selftest > "$WORK/ui-test.txt" 2>&1 &
 UI_PID=$!
-(sleep 30; kill "$UI_PID" 2>/dev/null || true) &
+(sleep 40; kill "$UI_PID" 2>/dev/null || true) &
 WATCHDOG=$!
 if wait "$UI_PID"; then UI_STATUS=0; else UI_STATUS=$?; fi
 kill "$WATCHDOG" 2>/dev/null || true
@@ -79,7 +90,7 @@ cat "$WORK/ui-test.txt"
 grep -q UI_SELFTEST_DONE_NO_SLEEP "$WORK/ui-test.txt" || fail "UI test incomplete"
 [ -s "$WORK/ui/simulation-0.png" ] && [ -s "$WORK/ui/simulation-1.png" ] || fail "UI pixels missing"
 
-# 3. Package and mount-verify the DMG.
+# 4. Package and mount-verify the DMG.
 log "creating $DMG_NAME"
 cp -R "$APP" "$STAGE/"
 cp "$REPO_ROOT/README.md" "$STAGE/README.txt"
