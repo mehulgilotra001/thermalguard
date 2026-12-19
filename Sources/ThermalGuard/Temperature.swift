@@ -154,3 +154,13 @@ enum LoginItemPolicy {
         !userOptedOut && !alreadyEnabled
     }
 }
+
+// MARK: - Log line
+
+enum ReadingLog {
+    /// One line per reading for ~/laptop-monitor/data/thermalguard.log.
+    static func line(_ t: Temperatures, cpuUsage: Double?, streak: Int, state: String) -> String {
+        func f(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "n/a" }
+        return "reading ssd=\(f(t.ssdC)) cpu_temp=\(f(t.cpuC)) cpu_usage=\(f(cpuUsage)) ssd_hot_streak=\(streak) macos=\(state)"
+    }
+}

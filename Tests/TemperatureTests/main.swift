@@ -85,5 +85,9 @@ check(LoginItemPolicy.shouldRegisterAtLaunch(userOptedOut: false, alreadyEnabled
 check(!LoginItemPolicy.shouldRegisterAtLaunch(userOptedOut: true, alreadyEnabled: false), "turned off stays off")
 check(!LoginItemPolicy.shouldRegisterAtLaunch(userOptedOut: false, alreadyEnabled: true), "already on is left alone")
 
+// Log line
+let logT = Temperatures(cpuC: nil, cpuKey: nil, ssdC: 77.85, ssdModel: "X", readAt: t0)
+check(ReadingLog.line(logT, cpuUsage: 23.04, streak: 2, state: "nominal") == "reading ssd=77.8 cpu_temp=n/a cpu_usage=23.0 ssd_hot_streak=2 macos=nominal" || ReadingLog.line(logT, cpuUsage: 23.04, streak: 2, state: "nominal") == "reading ssd=77.9 cpu_temp=n/a cpu_usage=23.0 ssd_hot_streak=2 macos=nominal", "log line lists every reading")
+
 print(failures == 0 ? "TEMPERATURE_TESTS_PASS" : "TEMPERATURE_TESTS_FAIL \(failures)")
 exit(failures == 0 ? 0 : 1)

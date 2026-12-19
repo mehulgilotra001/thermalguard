@@ -290,6 +290,35 @@ enum SelfTest {
 // xcpm level and CPU_Speed_Limit stay DIAGNOSTIC-ONLY: the index scale is
 // undocumented and speed limiting has non-thermal causes.
 
+/// Small log next to the laptop-monitor data: start, each reading, each alert
+/// and the choice made. Keeps one previous file at about 500 KB.
+enum TGLog {
+    static let url: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("laptop-monitor/data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("thermalguard.log")
+    }()
+    private static let queue = DispatchQueue(label: "thermalguard.log")
+
+    static func write(_ message: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        queue.async {
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+               size > 512_000 {
+                let old = url.appendingPathExtension("1")
+                try? FileManager.default.removeItem(at: old)
+                try? FileManager.default.moveItem(at: url, to: old)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+            } else {
+                try? Data(line.utf8).write(to: url)
+            }
+        }
+    }
+}
+
 /// Start at login through ServiceManagement (macOS 13+): a real login item,
 /// shown in System Settings > General > Login Items. No launchctl, no plist.
 enum LoginItem {
@@ -332,6 +361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cpuUsage: Double?
     private var diagItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var loginMenuItem: NSMenuItem!
+    // Held for the app's lifetime: without it App Nap delays the one-minute
+    // timer of this windowless menu-bar app (seen: a 2-minute alert at 4 min).
+    private var activity: NSObjectProtocol?
     private let pollInterval: TimeInterval = 60
     // Temperatures are read off the main thread: an NVMe SMART read that
     // stalls must not freeze the menu or the alert. One read at a time.
@@ -380,9 +412,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
             return
         }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Checks SSD temperature once a minute")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        TGLog.write("ThermalGuard \(version) started (pid \(getpid()))")
         if let problem = LoginItem.registerAtLaunchIfWanted() {
-            NSLog("ThermalGuard: start at login not set up: %@", problem)
+            TGLog.write("start at login not set up: \(problem)")
         }
+        TGLog.write("login item status \(SMAppService.mainApp.status.rawValue) (1 = enabled)")
         refreshLoginItem()
         lastTicks = Sensors.readCPUTicks()
         timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) {
@@ -438,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let until = snoozedUntil, Date() < until { return }
         guard let reason = trigger.reason(thermalState: reading.thermalState,
                                           ssdC: currentTemperatures()?.ssdC) else { return }
+        TGLog.write("cooldown offered: \(reason)")
         presentOverheatDialog(reading, simulated: false, reason: reason)
     }
 
@@ -451,6 +490,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.lastTemperatures = temps
                 self.trigger.recordSSD(temps.ssdC)
                 let reading = Sensors.read()
+                TGLog.write(ReadingLog.line(temps, cpuUsage: self.cpuUsage,
+                                            streak: self.trigger.hotStreak,
+                                            state: SelfTest.thermalStateName(reading.thermalState)))
                 self.updateStatus(reading)
                 self.considerCooldown(reading)
             }
@@ -541,6 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return // Continue in test mode needs no snooze bookkeeping
         }
 
+        TGLog.write("cooldown choice: \(response == .alertFirstButtonReturn ? "sleep 10 minutes" : "continue (snoozed 10 minutes)")")
         if response == .alertFirstButtonReturn {
             switch Cooldown.sleepWithWake(minutes: 10) {
             case .requested:
