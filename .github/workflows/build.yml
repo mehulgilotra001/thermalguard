@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   build:
-    # macos-15 (arm64 runner) cross-compiles for the user's Intel Mac.
+    # macos-15 (arm64 runner) cross-compiles for the target Intel Mac.
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -44,11 +44,13 @@ jobs:
             ${{ steps.build.outputs.ui_log }}
           retention-days: 7
 
-      - name: Create release carrying the DMG
+      - name: Create or refresh the release that carries the DMG
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ steps.build.outputs.version }}" \
+          TAG="v${{ steps.build.outputs.version }}"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" \
             "${{ steps.build.outputs.dmg_path }}" \
             "${{ steps.build.outputs.selftest_path }}" \
             "${{ steps.build.outputs.ui_path }}"/*.png \
@@ -60,7 +62,7 @@ jobs:
         run: |
           {
             echo "## ThermalGuard ${{ steps.build.outputs.dmg_name }}"
-            echo "Verified: compiled, self-test ran on macOS, DMG mounted and contents checked."
-            echo "Not proven here: on-device trigger reliability, sleep/wake and Continue flow on the the target laptop."
+            echo "Verified: compiled, decode fixtures, self-test on macOS, real panel and notice rendered, DMG mounted."
+            echo "Not proven here: on-device trigger behavior, display sleep and the cooling panel on the target laptop."
             echo "- sha256: \`${{ steps.build.outputs.dmg_sha256 }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
