@@ -1,84 +1,42 @@
-# ThermalGuard 0.8
+# ThermalGuard test build
 
-Native menu-bar guard for macOS 13 or later, Intel (x86_64). It watches the
-SSD's own temperature and, at the limit you set, darkens the screen and shows a
-"cooling down" panel until the drive cools.
-
-## Why the temperature source changed
-
-Earlier builds triggered on macOS thermal status. On this class of machine that
-status never carried a usable temperature series, so a status-based trigger
-could not fire. The only usable series is the SSD's NVMe SMART composite
-temperature, read through IOKit with no privileges, no driver and no
-administrator rights. That is the source this build uses.
+Native menu-bar app for macOS 13 or later, Intel. Shows measured temperatures (SSD, and CPU where the Mac publishes it) next to macOS system thermal status.
 
 ## Use
 
-Open the disk image and copy ThermalGuard to Applications. Launch it and look
-for the menu-bar readout: it shows the current SSD temperature, for example
-`72°`. The menu offers:
+Open the disk image and drag ThermalGuard onto the Applications shortcut. Open it once from Applications: it adds itself as a login item (System Settings > General > Login Items) and from then on starts in the background at every login, in the menu bar only, with no Dock icon. "Start at Login" in its menu turns that off, and it stays off. No EFI change, driver or root helper is installed. Quit stops monitoring until the next login.
 
-- **Trigger temperature**: 68, 70, 72, 75, 78 or 80 °C. Default 72 °C.
-- **When the limit is reached**: `Dark screen + cooling window` (default) or
-  `Sleep the whole Mac`.
-- **Check Now**: read the SSD immediately.
-- **Test cooling window (no sleep)**: preview the panel. Nothing sleeps and no
-  password is asked.
-- **Copy diagnostics**: current reading, settings and the last 40 log lines on
-  the clipboard.
-- **Start at login**: adds or removes a per-user LaunchAgent so the guard is
-  running after a restart.
-- **Quit ThermalGuard**: stops monitoring.
+The disk image is ad-hoc signed, not notarized: the first time, open it with right-click > Open, or allow it in System Settings > Privacy & Security.
 
-## What happens at the limit
+Choose "Simulate Overheating (Test)" to preview the warning. Both buttons in that clearly marked simulation are harmless: no password, wake scheduling or actual sleep.
 
-The display is asked to sleep with `pmset displaysleepnow`. No password and no
-administrator prompt is involved. A full-screen panel then appears on every
-display showing the live temperature, a countdown of how long the panel has
-been up, and one button: **Wake early (no password)**. The panel closes by
-itself once the drive has cooled 4 °C below the trigger.
+In real use the cooldown is offered when the SSD stays above 72 °C for two readings in a row (about two minutes), or when macOS reports serious or critical thermal status. "Sleep 10 Minutes" asks for administrator authorization, adds a one-shot wake about ten minutes later, then requests sleep. "Continue" postpones warnings for ten minutes; it does not cool the device. Save your work before sleeping. Existing scheduled events are not cancelled or changed.
 
-After any panel closes the guard pauses for 10 minutes and re-arms only when
-the drive is back below the trigger minus 4 °C, so it cannot loop on the same
-hot spell. Raise the trigger from the menu if it fires more often than you want.
+The wake time is a request, not a guarantee. Earlier scheduled wakes, lid position, power and firmware may change the result. Actual sleep/wake on this the target laptop has not been tested. A failed sleep request can leave the added wake scheduled; failures are reported rather than called success.
 
-If you switch the action to `Sleep the whole Mac`, the machine is asked to
-sleep with `pmset sleepnow` and the panel is shown until it does. Waking is up
-to you.
+## Important limitation
 
-## Limits
+Apple says unsupported or unknown thermal awareness always reports nominal. This app cannot distinguish that from a genuinely nominal condition. Reliability on this unsupported hardware is unverified. A nominal display is not proof the laptop is cool, and this test build is not a safety device. The SMC on the target laptop has no CPU temperature keys; the SSD sensor is the measured temperature available there. No stress test is needed or performed.
 
-- The NVMe SMART composite figure is the drive's own summary, not a guaranteed
-  physical hotspot. It is the number the drive reports about itself.
-- The panel is a window, not a lock: anything that dismisses it ends the
-  cooldown. It never locks the screen or changes a password.
-- If the SSD cannot be read the menu-bar readout shows `--°` and the guard does
-  nothing. It never treats a missing reading as a cool one.
-- Display sleep is a request. On hardware where the panel does not switch off,
-  the black panel still covers the screen.
-- Ad-hoc signed, not notarized: macOS may ask you to allow it once in
-  System Settings > Privacy & Security. Do not disable Gatekeeper.
+## Temperatures
 
-## Log
+The menu bar shows, for example, `SSD 78° 37%` (SSD temperature, then CPU usage), and the menu lists each source:
 
-`~/laptop-monitor/data/thermalguard.log` records each start, trigger, cooling
-panel close and any failed power request. It rotates at about 500 KB.
+- **SSD**: the NVMe drive's own composite temperature from SMART health data. Readable without administrator rights. It is the drive's sensor, not the CPU's.
+- **CPU**: read from the SMC (keys TC0P, TC0D, TC0E, ...). On the target laptop the SMC publishes no CPU temperature at all: VirtualSMC is loaded without its SMCProcessor plugin, so the CPU shows "n/a". Nothing is estimated in its place. Adding SMCProcessor to the OpenCore EFI would make it appear; this app does not change the EFI.
+- **Battery**: the registry value read 2931 in every sample over 15 days, charging or not, so it is a fixed driver value, not a sensor. It stays raw in `--selftest` only.
 
-## Verification in CI
+Temperatures are read in the background once a minute and hidden if a reading is more than three minutes old. The SSD reading drives the 72 °C cooldown; the CPU temperature, when present, is displayed only. The menu bar also shows overall CPU usage, e.g. `SSD 78° 37%`, and the menu lists the macOS status, CPU speed limit and XCPM level.
 
-Each build compiles the Objective-C reader and the Swift app for x86_64, runs
-the decode and service-selection fixtures, reads every signal and the SSD
-temperature once on a real macOS host, renders the actual panel and the actual
-notice (clicking both, never sleeping), then creates and mounts the disk image
-and checks its contents. None of that proves behavior on your own laptop; the
-temperature that matters is the one your drive reports there.
+Other displayed values (L = undocumented thermal index, % = CPU speed limit) are diagnostic only, not temperature and never triggers.
+
+## Verification
+
+The native build checks compilation, ad-hoc signature, read-only diagnostics, both harmless simulated alert buttons, actual AppKit alert rendering, and mounting the resulting disk image. None proves real sensor reliability or physical sleep/wake on this the target laptop. Ad-hoc signing is not Apple notarization; macOS may block an unnotarized downloaded app. Do not disable Gatekeeper system-wide.
 
 ## Sources
 
-NVMe SMART / health information log, composite temperature at bytes 1-2 in
-Kelvin (NVM Express Base Specification, figure "SMART / Health Information Log").
-
-Apple thermal state semantics:
+Apple thermal awareness semantics, including unsupported nominal behavior:
 https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/RespondToThermalStateChanges.html
 
 Apple pmset manual:
