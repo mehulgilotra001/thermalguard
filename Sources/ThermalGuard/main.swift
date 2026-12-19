@@ -1,790 +1,632 @@
 import AppKit
 import Foundation
 import IOKit
+import IOKit.pwr_mgt
+import ServiceManagement
 
 //
-//  ThermalGuard 0.8 - menu-bar SSD temperature guard.
+//  Sensors.swift
+//  ThermalGuard
 //
-//  Temperature source: the SSD's own NVMe SMART composite temperature, read
-//  through IOKit with no privileges. The macOS thermal-status path and the
-//  xcpm index are kept as diagnostics only: on this machine they never carried
-//  a usable temperature series, which is why a status-based trigger never fired.
+//  All sensor reads are unprivileged and read-only.
 //
-//  At the trigger temperature the app asks the display to sleep (no password,
-//  no administrator rights) and shows a dark "cooling down" panel on every
-//  display with a wake-early button. The action can be switched to a full
-//  machine sleep from the menu. Nothing here writes to a device or changes a
-//  system setting.
-//
+//  Signal semantics (grounded 2026-11-20, see docs/DESIGN-NOTES.txt):
+//  - xcpmLevel: machdep.xcpm.cpu_thermal_level. NOT a temperature. An XCPM
+//    thermal index on an undocumented scale; values can exceed 100. Empirical
+//    reports (Mozilla bug 1585750) put throttling onset near ~99.
+//  - cpuSpeedLimit: IOPMrootDomain "CPU_Speed_Limit", 0...100. Below 100 means
+//    macOS is actively limiting CPU speed. Causes include heat AND power
+//    limits, so it is not by itself proof of overheating.
+//  - batteryTempRaw: diagnostics only. Provider units unverified; never
+//    converted or used as a trigger.
+//  - thermalState: the ONLY trigger, serious or critical. Unsupported
+//    hardware can return nominal permanently. Nominal is not proof of cooling.
+//  Measured temperatures (SSD via NVMe SMART, CPU via SMC when published)
+//  are read by readTemperatures() and decoded in Temperature.swift. They are
+//  displayed, never triggers.
 
-// MARK: - Diagnostics that are not temperatures
 
 struct ThermalReading {
-    var xcpmLevel: Int          // undocumented thermal index, NOT degrees
-    var cpuSpeedLimit: Int      // 100 = no limiting; below 100 = macOS is limiting
-    var thermalState: ProcessInfo.ThermalState
-    var batteryTempRaw: Int?    // raw registry value, units unverified
+    var xcpmLevel: Int         // thermal index, undocumented scale, NOT degrees
+    var cpuSpeedLimit: Int     // 100 = no limiting; <100 = macOS is throttling
+    var thermalState: ProcessInfo.ThermalState // documented system assessment
+    var batteryTempRaw: Int?   // raw registry value; units UNVERIFIED,
+                               // diagnostics only
 }
 
 enum Sensors {
 
+    // MARK: - XCPM thermal index (sysctl, no privileges)
+
     static func readXcpmLevel() -> Int? {
         var value: Int32 = 0
         var size = MemoryLayout<Int32>.size
-        let ok = "machdep.xcpm.cpu_thermal_level".withCString { name -> Int32 in
-            sysctlbyname(name, &value, &size, nil, 0)
+        let name = "machdep.xcpm.cpu_thermal_level"
+        let ok = name.withCString { cName -> Int32 in
+            sysctlbyname(cName, &value, &size, nil, 0)
         }
         return ok == 0 ? Int(value) : nil
     }
 
+    // MARK: - CPU_Speed_Limit (IOKit IOPMrootDomain, no privileges)
+
     static func readCPUSpeedLimit() -> Int? {
+        // pmset -g therm reads this through IOPMCopyCPUPowerStatus; the
+        // IOPMrootDomain registry property is not published on every Mac
+        // (absent on the target laptop), so it is only the fallback.
+        var status: Unmanaged<CFDictionary>?
+        if IOPMCopyCPUPowerStatus(&status) == kIOReturnSuccess,
+           let dict = status?.takeRetainedValue() as? [String: Any],
+           let limit = dict[kIOPMCPUPowerLimitProcessorSpeedKey] as? Int {
+            return limit
+        }
         let entry = IOServiceGetMatchingService(kIOMainPortDefault,
                                                 IOServiceNameMatching("IOPMrootDomain"))
         guard entry != IO_OBJECT_NULL else { return nil }
         defer { IOObjectRelease(entry) }
-        let prop = IORegistryEntryCreateCFProperty(entry, "CPU_Speed_Limit" as CFString,
+        let prop = IORegistryEntryCreateCFProperty(entry,
+                                                   "CPU_Speed_Limit" as CFString,
                                                    kCFAllocatorDefault, 0)
-        return prop?.takeRetainedValue() as? Int
+        guard let value = prop?.takeRetainedValue() as? Int else { return nil }
+        return value
     }
+
+    // MARK: - Battery temperature, RAW value only (units unverified)
 
     static func readBatteryTemperatureRaw() -> Int? {
         let entry = IOServiceGetMatchingService(kIOMainPortDefault,
                                                 IOServiceMatching("AppleSmartBattery"))
         guard entry != IO_OBJECT_NULL else { return nil }
         defer { IOObjectRelease(entry) }
-        let prop = IORegistryEntryCreateCFProperty(entry, "Temperature" as CFString,
+        let prop = IORegistryEntryCreateCFProperty(entry,
+                                                   "Temperature" as CFString,
                                                    kCFAllocatorDefault, 0)
+        // Deliberately NOT converted to degrees: provider units (tenths of
+        // Kelvin vs centi-degrees) are unverified on this machine.
         return prop?.takeRetainedValue() as? Int
     }
 
+    // MARK: - Measured temperatures (SensorBridge.c, decoded in Temperature.swift)
+
+    static func readCPUTemperature() -> (celsius: Double, key: String)? {
+        for key in TemperatureDecode.cpuKeys {
+            var value = TGSMCValue()
+            guard tg_smc_read(key, &value) == 0 else { continue }
+            let type = fourCC(value.dataType)
+            let size = min(Int(value.dataSize), 32)
+            let bytes = withUnsafeBytes(of: value.bytes) { Array($0.prefix(size)) }
+            if let c = TemperatureDecode.celsius(smcType: type, bytes: bytes) { return (c, key) }
+        }
+        return nil
+    }
+
+    static func readSSDTemperature() -> (celsius: Double, model: String)? {
+        var drives = [TGNVMeTemp](repeating: TGNVMeTemp(), count: 4)
+        let n = tg_nvme_temperatures(&drives, Int32(drives.count))
+        guard n > 0 else { return nil }
+        // Hottest drive with a valid reading.
+        var best: (celsius: Double, model: String)?
+        for drive in drives.prefix(Int(n)) {
+            guard let c = TemperatureDecode.celsius(nvmeKelvin: Int(drive.kelvin)) else { continue }
+            let model = withUnsafeBytes(of: drive.model) { raw in
+                String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if best == nil || c > best!.celsius { best = (c, model) }
+        }
+        return best
+    }
+
+    /// Can take a moment (NVMe SMART); call off the main thread in the app.
+    static func readTemperatures() -> Temperatures {
+        let cpu = readCPUTemperature()
+        let ssd = readSSDTemperature()
+        return Temperatures(cpuC: cpu?.celsius, cpuKey: cpu?.key,
+                            ssdC: ssd?.celsius, ssdModel: ssd?.model, readAt: Date())
+    }
+
+    private static func fourCC(_ v: UInt32) -> String {
+        let chars = [v >> 24, v >> 16, v >> 8, v].map { Character(UnicodeScalar(UInt8($0 & 0xFF))) }
+        return String(chars)
+    }
+
+    // MARK: - CPU usage (host tick counters, no privileges)
+
+    static func readCPUTicks() -> CPUTicks? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        let t = info.cpu_ticks
+        return CPUTicks(user: UInt64(t.0), system: UInt64(t.1), idle: UInt64(t.2), nice: UInt64(t.3))
+    }
+
+    // MARK: - Combined reading
+
     static func read() -> ThermalReading {
-        ThermalReading(xcpmLevel: readXcpmLevel() ?? -1,
-                       cpuSpeedLimit: readCPUSpeedLimit() ?? -1,
-                       thermalState: ProcessInfo.processInfo.thermalState,
-                       batteryTempRaw: readBatteryTemperatureRaw())
+        return ThermalReading(
+            xcpmLevel: readXcpmLevel() ?? -1,
+            cpuSpeedLimit: readCPUSpeedLimit() ?? -1,
+            thermalState: ProcessInfo.processInfo.thermalState,
+            batteryTempRaw: readBatteryTemperatureRaw()
+        )
     }
 }
 
-// MARK: - SSD temperature
+//
+//  Cooldown.swift
+//  ThermalGuard
+//
+//  The only privileged action in the whole app lives here: scheduling the
+//  one-shot wake 10 minutes ahead via `pmset schedule wakeorpoweron`, behind
+//  a single admin prompt, at the moment the user picks "Sleep 10 Minutes".
+//  The app never cancels existing scheduled events; it only ever adds one.
+//
 
-struct SmartSample {
-    var available: Bool
-    var celsius: Double
-    var rawKelvin: UInt32
-    var model: String
-    var status: String
-    var at: Date
-    var timedOut: Bool = false
 
-    var display: String {
-        available ? String(format: "%.1f C", celsius) : "unavailable"
-    }
-}
-
-enum SmartReader {
-    /// One synchronous read. Only used by --selftest and by the background queue.
-    static func readOnce() -> SmartSample {
-        let reading = TGReadSSDTemperature()
-        return SmartSample(available: reading.available,
-                           celsius: reading.celsius,
-                           rawKelvin: reading.rawKelvin,
-                           model: reading.model,
-                           status: reading.status,
-                           at: Date())
-    }
-}
-
-/// Reads the SSD temperature off the main thread, one read at a time, and
-/// reports a timeout instead of ever freezing the UI on a stalled sensor call.
-final class SmartSensor {
-    private let queue = DispatchQueue(label: "thermalguard.smart", qos: .userInitiated)
-    private var busy = false
-
-    func read(_ done: @escaping (SmartSample) -> Void) {
-        guard !busy else { return }
-        busy = true
-        let started = Date()
-        var reported = false
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-            guard let self = self, !reported else { return }
-            reported = true
-            self.busy = false
-            var sample = SmartSample(available: false, celsius: 0, rawKelvin: 0,
-                                     model: "", status: "SSD temperature read timed out after 8 s",
-                                     at: started)
-            sample.timedOut = true
-            done(sample)
-        }
-
-        queue.async { [weak self] in
-            let reading = TGReadSSDTemperature()
-            DispatchQueue.main.async {
-                guard let self = self, !reported else { return }
-                reported = true
-                self.busy = false
-                done(SmartSample(available: reading.available,
-                                 celsius: reading.celsius,
-                                 rawKelvin: reading.rawKelvin,
-                                 model: reading.model,
-                                 status: reading.status,
-                                 at: Date()))
-            }
-        }
-    }
-}
-
-// MARK: - Settings
-
-enum CoolingAction: String {
-    case cooldownWindow
-    case sleepMac
-}
-
-final class Settings {
-    static let shared = Settings()
-    private let defaults = UserDefaults.standard
-
-    private enum Key {
-        static let trigger = "triggerCelsius"
-        static let action = "coolingAction"
-        static let snooze = "snoozeMinutes"
-        static let loginItemAsked = "loginItemAsked"
-    }
-
-    var triggerCelsius: Double {
-        get {
-            let value = defaults.double(forKey: Key.trigger)
-            return value > 0 ? value : 72.0
-        }
-        set { defaults.set(newValue, forKey: Key.trigger) }
-    }
-
-    /// Re-arm only after the SSD has cooled this far, so the guard cannot
-    /// retrigger on the same hot spell.
-    var rearmCelsius: Double { max(40, triggerCelsius - 4) }
-
-    var action: CoolingAction {
-        get { CoolingAction(rawValue: defaults.string(forKey: Key.action) ?? "") ?? .cooldownWindow }
-        set { defaults.set(newValue.rawValue, forKey: Key.action) }
-    }
-
-    var snoozeMinutes: Double {
-        get {
-            let value = defaults.double(forKey: Key.snooze)
-            return value > 0 ? value : 10
-        }
-        set { defaults.set(newValue, forKey: Key.snooze) }
-    }
-
-    var loginItemAsked: Bool {
-        get { defaults.bool(forKey: Key.loginItemAsked) }
-        set { defaults.set(newValue, forKey: Key.loginItemAsked) }
-    }
-
-    var pollSeconds: TimeInterval { 10 }
-}
-
-// MARK: - Power actions (no administrator rights, no password)
-
-enum Power {
-    /// Asks the display to sleep. Returns nil on success.
-    static func sleepDisplay() -> String? { run("displaysleepnow") }
-
-    /// Asks the whole machine to sleep. Returns nil once the request was accepted.
-    static func sleepMac() -> String? { run("sleepnow") }
-
-    private static func run(_ argument: String) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        process.arguments = [argument]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-        } catch {
-            return "Could not run pmset \(argument)."
-        }
-        process.waitUntilExit()
-        if process.terminationStatus == 0 { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let text = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? "pmset \(argument) failed (exit \(process.terminationStatus))." : text
-    }
-}
-
-// MARK: - Diagnostics log
-
-enum Diagnostics {
-    static let fileURL: URL = {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let directory = home.appendingPathComponent("laptop-monitor/data", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent("thermalguard.log")
-    }()
-
-    private static let queue = DispatchQueue(label: "thermalguard.log")
-
-    static func log(_ message: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let line = "\(stamp) \(message)\n"
-        queue.async {
-            let url = fileURL
-            if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let size = attributes[.size] as? Int, size > 512_000 {
-                try? FileManager.default.removeItem(at: url)
-            }
-            if let handle = try? FileHandle(forWritingTo: url) {
-                handle.seekToEndOfFile()
-                handle.write(line.data(using: .utf8) ?? Data())
-                try? handle.close()
-            } else {
-                try? line.data(using: .utf8)?.write(to: url)
-            }
-        }
-    }
-
-    static func tail(_ lineCount: Int) -> String {
-        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else {
-            return "no log yet at \(fileURL.path)"
-        }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        return lines.suffix(lineCount).joined(separator: "\n")
-    }
-}
-
-// MARK: - Login item (LaunchAgent, no administrator rights)
-
-enum LoginItemResult {
-    case ok
+enum CooldownResult {
+    case requested
     case failed(String)
 }
 
-enum LoginItem {
-    static let label = "com.mehul.thermalguard"
-
-    static var plistURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
-    }
-
-    static var isEnabled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
-    }
-
-    static func enable() -> LoginItemResult {
-        guard let executable = Bundle.main.executablePath else {
-            return .failed("The app bundle path could not be resolved.")
-        }
-        guard executable.contains("/Applications/") else {
-            return .failed("ThermalGuard is running from \(executable). Move it to /Applications first.")
-        }
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(label)</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(executable)</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <false/>
-        </dict>
-        </plist>
-        """
-        do {
-            try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try plist.write(to: plistURL, atomically: true, encoding: .utf8)
-        } catch {
-            return .failed(error.localizedDescription)
-        }
-        _ = runLaunchctl(["load", "-w", plistURL.path])
-        return .ok
-    }
-
-    static func disable() -> LoginItemResult {
-        _ = runLaunchctl(["unload", "-w", plistURL.path])
-        do {
-            try FileManager.default.removeItem(at: plistURL)
-        } catch {
-            return .failed(error.localizedDescription)
-        }
-        return .ok
-    }
-
-    @discardableResult
-    private static func runLaunchctl(_ arguments: [String]) -> Int32 {
+enum Cooldown {
+    static func sleepWithWake(minutes: Int) -> CooldownResult {
+        guard minutes == 10 else { return .failed("Unsupported duration. Nothing changed.") }
+        // Static command only. Date is computed AFTER authentication, so time
+        // spent answering the password prompt does not shorten the interval.
+        // No user data, shell-eval, persistent helper or settings changes.
+        let command = "when=$(/bin/date -v+10M '+%m/%d/%y %H:%M:%S') || exit 1; " +
+            "/usr/bin/pmset schedule wakeorpoweron \"$when\" com.mehul.thermalguard || exit 1; " +
+            "echo WAKE_SCHEDULED; /usr/bin/pmset sleepnow"
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"" + escaped + "\" with administrator privileges"
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        process.standardOutput = output
+        process.standardError = output
         do {
             try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 { return .requested }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return .failed(text.contains("WAKE_SCHEDULED")
+                ? "A wake was scheduled, but the sleep request failed. The wake may remain scheduled for about 10 minutes from authorization."
+                : "The request was cancelled or failed. Sleep was not confirmed. A wake event may remain if scheduling succeeded before the failure.")
         } catch {
-            return -1
+            return .failed("Could not start the sleep request. Nothing changed.")
         }
-        process.waitUntilExit()
-        return process.terminationStatus
     }
 }
 
-// MARK: - Cooling panel
+//
+//  SelfTest.swift
+//  ThermalGuard
+//
+//  --selftest: read every sensor once, print each result with its source,
+//  and exit. Runs headless (no NSApplication), so CI macOS runners can
+//  execute it as a runtime artifact. Missing diagnostics are reported rather
+//  than treated as thermal-status trigger failure.
+//
 
-final class ShadeWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
-}
 
-final class ClosureButton: NSButton {
-    private var onPress: (() -> Void)?
+enum SelfTest {
 
-    init(title: String, onPress: @escaping () -> Void) {
-        super.init(frame: .zero)
-        self.title = title
-        self.onPress = onPress
-        self.target = self
-        self.action = #selector(pressed)
-        self.bezelStyle = .rounded
-        self.controlSize = .large
-        self.keyEquivalent = "\r"
-        self.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+    static func run() -> Never {
+        let reading = Sensors.read()
+
+        if let raw = reading.batteryTempRaw {
+            // Deliberately not converted: provider units on this machine are
+            // unverified (tenths of Kelvin vs centi-degrees), so this value
+            // is diagnostics-only and never shown as degrees.
+            print("battery_temp_raw=\(raw) (units unverified, not degrees)")
+        } else {
+            print("battery_temp_raw=unavailable")
+        }
+        print("xcpm_level=\(reading.xcpmLevel)")
+        print("cpu_speed_limit=\(reading.cpuSpeedLimit)")
+        print("thermal_state=\(thermalStateName(reading.thermalState))")
+        let temps = Sensors.readTemperatures()
+        if let c = temps.cpuC {
+            print(String(format: "cpu_temp_c=%.2f (SMC %@)", c, temps.cpuKey ?? "?"))
+        } else {
+            print("cpu_temp_c=unavailable (no SMC CPU temperature key)")
+        }
+        if let s = temps.ssdC {
+            print(String(format: "ssd_temp_c=%.2f (NVMe SMART, %@)", s, temps.ssdModel ?? ""))
+        } else {
+            print("ssd_temp_c=unavailable")
+        }
+
+        // sysctls available on this Mac (diagnostic context for CI artifacts):
+        for name in ["machdep.xcpm.gpu_thermal_level",
+                     "machdep.xcpm.cpu_thermal_level"] {
+            var value: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            let ok = name.withCString { sysctlbyname($0, &value, &size, nil, 0) }
+            print("sysctl \(name): \(ok == 0 ? String(value) : "unavailable")")
+        }
+
+        print("SELFTEST_DONE")
+        // Completion (SELFTEST_DONE) is the CI pass criterion, not exit code:
+        // the xcpm sysctl is Intel-only and CPU_Speed_Limit may be absent on
+        // Apple Silicon CI runners, so unreadable core signals here are a
+        // host difference, not a defect. The user's the target laptop is where core
+        // signal readability is verified.
+        if reading.xcpmLevel < 0 || reading.cpuSpeedLimit < 0 {
+            print("note=diagnostic signals unavailable on this build host; they are not cooling triggers")
+        }
+        exit(0)
     }
 
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    @objc private func pressed() { onPress?() }
+    static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
 }
 
-/// A dark full-screen panel on every display, with a live temperature readout
-/// and one button. No password is involved anywhere in this flow.
-final class CooldownPanel {
-    private var windows: [ShadeWindow] = []
-    private var temperatureLabels: [NSTextField] = []
-    private var detailLabels: [NSTextField] = []
-    private var closeHandler: (() -> Void)?
-    private(set) var startedAt = Date()
-    private(set) var isTest = false
+//
+//  AppDelegate.swift
+//  ThermalGuard
+//
+//  Menu-bar agent: polls thermal signals once a minute, and on overheating
+//  shows a native dialog with "Sleep 10 Minutes" and "Continue".
+//
 
-    var isOpen: Bool { !windows.isEmpty }
-    var mainWindow: NSWindow? { windows.first }
 
-    func show(test: Bool, sample: SmartSample, target: Double, note: String?, onClose: @escaping () -> Void) {
-        guard windows.isEmpty else { return }
-        isTest = test
-        startedAt = Date()
-        closeHandler = onClose
-        temperatureLabels.removeAll()
-        detailLabels.removeAll()
+// Approved triggers (owner, 2026-12-19): macOS serious/critical status, or the
+// SSD above 72 C for two readings in a row (CooldownTrigger, Temperature.swift).
+// xcpm level and CPU_Speed_Limit stay DIAGNOSTIC-ONLY: the index scale is
+// undocumented and speed limiting has non-thermal causes.
 
-        for screen in NSScreen.screens {
-            let window = ShadeWindow(contentRect: screen.frame, styleMask: .borderless,
-                                     backing: .buffered, defer: false)
-            window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
-            window.isOpaque = true
-            window.backgroundColor = .black
-            window.hasShadow = false
-            window.isReleasedWhenClosed = false
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+/// Small log next to the laptop-monitor data: start, each reading, each alert
+/// and the choice made. Keeps one previous file at about 500 KB.
+enum TGLog {
+    static let url: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("laptop-monitor/data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("thermalguard.log")
+    }()
+    private static let queue = DispatchQueue(label: "thermalguard.log")
 
-            let content = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-            let stack = NSStackView()
-            stack.orientation = .vertical
-            stack.alignment = .centerX
-            stack.spacing = 16
-            stack.translatesAutoresizingMaskIntoConstraints = false
-
-            let heading = NSTextField(labelWithString: test ? "TEST: cooling down" : "Cooling down")
-            heading.font = NSFont.systemFont(ofSize: 44, weight: .light)
-            heading.textColor = NSColor.white.withAlphaComponent(0.92)
-            heading.alignment = .center
-
-            let temperature = NSTextField(labelWithString: sample.display)
-            temperature.font = NSFont.monospacedDigitSystemFont(ofSize: 96, weight: .ultraLight)
-            temperature.textColor = NSColor.white.withAlphaComponent(0.85)
-            temperature.alignment = .center
-
-            let detail = NSTextField(labelWithString: "")
-            detail.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-            detail.textColor = NSColor.white.withAlphaComponent(0.55)
-            detail.alignment = .center
-
-            let hint = NSTextField(labelWithString: test
-                ? "Simulation only: nothing sleeps and no password is asked."
-                : "The display was put to sleep. Leave the laptop on a hard, ventilated surface.")
-            hint.font = NSFont.systemFont(ofSize: 15, weight: .light)
-            hint.textColor = NSColor.white.withAlphaComponent(0.5)
-            hint.alignment = .center
-            hint.maximumNumberOfLines = 3
-            hint.preferredMaxLayoutWidth = 620
-
-            let extra = NSTextField(labelWithString: note ?? "")
-            extra.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-            extra.textColor = NSColor.systemOrange.withAlphaComponent(0.9)
-            extra.alignment = .center
-            extra.maximumNumberOfLines = 3
-            extra.preferredMaxLayoutWidth = 620
-
-            let button = ClosureButton(title: "Wake early (no password)") { [weak self] in
-                self?.close()
+    static func write(_ message: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        queue.async {
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+               size > 512_000 {
+                let old = url.appendingPathExtension("1")
+                try? FileManager.default.removeItem(at: old)
+                try? FileManager.default.moveItem(at: url, to: old)
             }
-
-            stack.addArrangedSubview(heading)
-            stack.addArrangedSubview(temperature)
-            stack.addArrangedSubview(detail)
-            stack.addArrangedSubview(hint)
-            if note != nil { stack.addArrangedSubview(extra) }
-            stack.addArrangedSubview(button)
-
-            content.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-                stack.widthAnchor.constraint(lessThanOrEqualToConstant: 660)
-            ])
-            window.contentView = content
-
-            temperatureLabels.append(temperature)
-            detailLabels.append(detail)
-            windows.append(window)
-
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.3
-                window.animator().alphaValue = 1
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+            } else {
+                try? Data(line.utf8).write(to: url)
             }
         }
-        NSApp.activate(ignoringOtherApps: true)
-        windows.first?.makeKeyAndOrderFront(nil)
-        update(sample: sample, target: target)
-    }
-
-    func update(sample: SmartSample, target: Double) {
-        guard !windows.isEmpty else { return }
-        let elapsed = Int(Date().timeIntervalSince(startedAt))
-        let reading = sample.available ? sample.display : "reading unavailable"
-        let detail = String(format: "target %.0f C   -   %dm %02ds   -   SSD NVMe SMART",
-                            target, elapsed / 60, elapsed % 60)
-        for label in temperatureLabels { label.stringValue = reading }
-        for label in detailLabels { label.stringValue = detail }
-    }
-
-    func close() {
-        guard !windows.isEmpty else { return }
-        let closing = windows
-        windows.removeAll()
-        temperatureLabels.removeAll()
-        detailLabels.removeAll()
-        let handler = closeHandler
-        closeHandler = nil
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.25
-            closing.forEach { $0.animator().alphaValue = 0 }
-        }, completionHandler: {
-            closing.forEach { $0.orderOut(nil); $0.close() }
-        })
-        handler?()
     }
 }
 
-// MARK: - App
+/// Start at login through ServiceManagement (macOS 13+): a real login item,
+/// shown in System Settings > General > Login Items. No launchctl, no plist.
+enum LoginItem {
+    private static let optOutKey = "loginItemTurnedOffByUser"
+
+    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
+    static var needsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+    static var userOptedOut: Bool {
+        get { UserDefaults.standard.bool(forKey: optOutKey) }
+        set { UserDefaults.standard.set(newValue, forKey: optOutKey) }
+    }
+
+    static func registerAtLaunchIfWanted() -> String? {
+        guard LoginItemPolicy.shouldRegisterAtLaunch(userOptedOut: userOptedOut,
+                                                     alreadyEnabled: isEnabled) else { return nil }
+        do { try SMAppService.mainApp.register(); return nil }
+        catch { return error.localizedDescription }
+    }
+
+    static func set(_ on: Bool) -> String? {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            userOptedOut = !on
+            return nil
+        } catch { return error.localizedDescription }
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    private let settings = Settings.shared
-    private let sensor = SmartSensor()
-    private let panel = CooldownPanel()
-
     private var statusItem: NSStatusItem!
-    private var statusLine: NSMenuItem!
     private var timer: Timer?
-    private var lastSample: SmartSample?
-    private var armed = true
-    private var snoozedUntil: Date?
-    private var lastTriggerAt: Date?
-    private var loginItem: NSMenuItem!
+    private var thermalObserver: NSObjectProtocol?
+    private var uiTestIndex = 0
     private let uiTestMode = CommandLine.arguments.contains("--ui-selftest")
+    private var dialogShowing = false
+    private var snoozedUntil: Date?
+    private var trigger = CooldownTrigger()
+    private var lastTicks: CPUTicks?
+    private var cpuUsage: Double?
+    private var diagItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var loginMenuItem: NSMenuItem!
+    // Held for the app's lifetime: without it App Nap delays the one-minute
+    // timer of this windowless menu-bar app (seen: a 2-minute alert at 4 min).
+    private var activity: NSObjectProtocol?
+    private let pollInterval: TimeInterval = 60
+    // Temperatures are read off the main thread: an NVMe SMART read that
+    // stalls must not freeze the menu or the alert. One read at a time.
+    private let sensorQueue = DispatchQueue(label: "thermalguard.temperatures", qos: .utility)
+    private var temperatureReadInFlight = false
+    private var lastTemperatures: Temperatures?
+    private var tempItems: [NSMenuItem] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        buildMenu()
-        Diagnostics.log("ThermalGuard 0.8 started (trigger \(settings.triggerCelsius) C, action \(settings.action.rawValue))")
-
-        if uiTestMode { return }
-
-        let pollTimer = Timer(timeInterval: settings.pollSeconds, repeats: true) { [weak self] _ in
-            self?.poll()
-        }
-        RunLoop.main.add(pollTimer, forMode: .common)
-        timer = pollTimer
-        poll()
-        offerLoginItemOnce()
-    }
-
-    // MARK: Menu
-
-    private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "-- C"
+        statusItem.button?.title = "TG"
 
         let menu = NSMenu()
-
-        statusLine = NSMenuItem(title: "Reading SSD temperature...", action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
-
-        let check = NSMenuItem(title: "Check Now", action: #selector(checkNow), keyEquivalent: "r")
-        check.target = self
-        menu.addItem(check)
-        menu.addItem(.separator())
-
-        let triggerMenu = NSMenu()
-        for value in [68.0, 70.0, 72.0, 75.0, 78.0, 80.0] {
-            let item = NSMenuItem(title: String(format: "%.0f C", value),
-                                  action: #selector(setTrigger(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = value
-            triggerMenu.addItem(item)
+        let checkItem = NSMenuItem(title: "Check Now", action: #selector(checkNow),
+                                   keyEquivalent: "")
+        checkItem.target = self
+        let simItem = NSMenuItem(title: "Simulate Overheating (Test)",
+                                 action: #selector(simulate), keyEquivalent: "t")
+        simItem.target = self
+        let quitItem = NSMenuItem(title: "Quit ThermalGuard", action: #selector(quit),
+                                  keyEquivalent: "q")
+        quitItem.target = self
+        for _ in 0..<2 {
+            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            tempItems.append(item)
+            menu.addItem(item)
         }
-        let triggerRoot = NSMenuItem(title: "Trigger temperature", action: nil, keyEquivalent: "")
-        triggerRoot.submenu = triggerMenu
-        menu.addItem(triggerRoot)
-
-        let actionMenu = NSMenu()
-        let darkScreen = NSMenuItem(title: "Dark screen + cooling window", action: #selector(setAction(_:)), keyEquivalent: "")
-        darkScreen.target = self
-        darkScreen.representedObject = CoolingAction.cooldownWindow.rawValue
-        let sleepMac = NSMenuItem(title: "Sleep the whole Mac", action: #selector(setAction(_:)), keyEquivalent: "")
-        sleepMac.target = self
-        sleepMac.representedObject = CoolingAction.sleepMac.rawValue
-        actionMenu.addItem(darkScreen)
-        actionMenu.addItem(sleepMac)
-        let actionRoot = NSMenuItem(title: "When the limit is reached", action: nil, keyEquivalent: "")
-        actionRoot.submenu = actionMenu
-        menu.addItem(actionRoot)
-
+        diagItem.isEnabled = false
+        menu.addItem(diagItem)
+        let rule = NSMenuItem(title: "Cooldown offered when the SSD stays above 72 °C or macOS reports serious heat.", action: nil, keyEquivalent: "")
+        rule.isEnabled = false
+        menu.addItem(rule)
         menu.addItem(.separator())
-
-        let test = NSMenuItem(title: "Test cooling window (no sleep)", action: #selector(testPanel), keyEquivalent: "t")
-        test.target = self
-        menu.addItem(test)
-
-        let copy = NSMenuItem(title: "Copy diagnostics", action: #selector(copyDiagnostics), keyEquivalent: "")
-        copy.target = self
-        menu.addItem(copy)
-
-        loginItem = NSMenuItem(title: "Start at login", action: #selector(toggleLoginItem), keyEquivalent: "")
-        loginItem.target = self
-        menu.addItem(loginItem)
+        menu.addItem(checkItem)
+        menu.addItem(simItem)
+        loginMenuItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        loginMenuItem.target = self
+        menu.addItem(loginMenuItem)
         menu.addItem(.separator())
-
-        let quit = NSMenuItem(title: "Quit ThermalGuard", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
-
+        menu.addItem(quitItem)
         statusItem.menu = menu
-        refreshMenuState()
-    }
 
-    private func refreshMenuState() {
-        if let triggerMenu = statusItem.menu?.items.first(where: { $0.title == "Trigger temperature" })?.submenu {
-            for item in triggerMenu.items {
-                let value = item.representedObject as? Double ?? 0
-                item.state = abs(value - settings.triggerCelsius) < 0.01 ? .on : .off
-            }
+        if uiTestMode {
+            lastTemperatures = Sensors.readTemperatures()
+            DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
+            return
         }
-        if let actionMenu = statusItem.menu?.items.first(where: { $0.title == "When the limit is reached" })?.submenu {
-            for item in actionMenu.items {
-                let raw = item.representedObject as? String ?? ""
-                item.state = raw == settings.action.rawValue ? .on : .off
-            }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Checks SSD temperature once a minute")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        TGLog.write("ThermalGuard \(version) started (pid \(getpid()))")
+        if let problem = LoginItem.registerAtLaunchIfWanted() {
+            TGLog.write("start at login not set up: \(problem)")
         }
-        loginItem?.state = LoginItem.isEnabled ? .on : .off
+        TGLog.write("login item status \(SMAppService.mainApp.status.rawValue) (1 = enabled)")
+        refreshLoginItem()
+        lastTicks = Sensors.readCPUTicks()
+        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) {
+            [weak self] _ in self?.evaluate()
+        }
+        // Apple delivers notifications on a global queue. AppKit stays main.
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil,
+            queue: .main) { [weak self] _ in self?.evaluate() }
+        evaluate()
     }
 
-    @objc private func checkNow() { poll() }
+    @objc private func checkNow() { evaluate() }
 
-    @objc private func setTrigger(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? Double else { return }
-        settings.triggerCelsius = value
-        armed = true
-        Diagnostics.log("trigger temperature set to \(value) C")
-        refreshMenuState()
-        poll()
+    @objc private func toggleLogin() {
+        if let problem = LoginItem.set(!LoginItem.isEnabled) {
+            showNotice(title: "Start at Login not changed", text: problem)
+        }
+        refreshLoginItem()
     }
 
-    @objc private func setAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let action = CoolingAction(rawValue: raw) else { return }
-        settings.action = action
-        Diagnostics.log("cooling action set to \(raw)")
-        refreshMenuState()
+    private func refreshLoginItem() {
+        loginMenuItem?.state = LoginItem.isEnabled ? .on : .off
+        loginMenuItem?.title = LoginItem.needsApproval
+            ? "Start at Login (approve in System Settings > Login Items)" : "Start at Login"
     }
-
     @objc private func quit() { NSApp.terminate(nil) }
 
-    // MARK: Login item
-
-    private func offerLoginItemOnce() {
-        guard !settings.loginItemAsked else { return }
-        settings.loginItemAsked = true
-        guard !LoginItem.isEnabled else { return }
-        // A guard that does not start with the Mac is not a guard.
-        switch LoginItem.enable() {
-        case .ok:
-            Diagnostics.log("login item registered at \(LoginItem.plistURL.path)")
-        case .failed(let reason):
-            Diagnostics.log("login item registration failed: \(reason)")
-        }
-        refreshMenuState()
+    /// Manual simulated flow: shows the real dialog with a clear TEST marker.
+    /// No admin prompt, no wake scheduling, no sleep - ever - in this mode.
+    @objc private func simulate() {
+        guard !dialogShowing else { return }
+        presentOverheatDialog(Sensors.read(), simulated: true)
     }
 
-    @objc private func toggleLoginItem() {
-        if LoginItem.isEnabled {
-            switch LoginItem.disable() {
-            case .ok:
-                Diagnostics.log("login item removed")
-            case .failed(let reason):
-                showNotice(title: "Could not remove the login item", text: reason)
-            }
-        } else {
-            switch LoginItem.enable() {
-            case .ok:
-                Diagnostics.log("login item registered at \(LoginItem.plistURL.path)")
-            case .failed(let reason):
-                showNotice(title: "Could not add the login item",
-                           text: reason + "\n\nKeep ThermalGuard in /Applications and try again.")
-            }
+    // MARK: - Evaluation
+
+    private func evaluate() {
+        if let now = Sensors.readCPUTicks() {
+            if let before = lastTicks { cpuUsage = CPUUsage.busyPercent(from: before, to: now) }
+            lastTicks = now
         }
-        refreshMenuState()
+        let reading = Sensors.read()
+        updateStatus(reading)
+        refreshLoginItem()
+        refreshTemperatures()
+        considerCooldown(reading)
     }
 
-    // MARK: Polling and trigger
-
-    private func poll() {
-        sensor.read { [weak self] sample in
-            self?.apply(sample)
-        }
-    }
-
-    private func apply(_ sample: SmartSample) {
-        lastSample = sample
-        updateStatus(sample)
-        if panel.isOpen {
-            panel.update(sample: sample, target: settings.triggerCelsius)
-            if !panel.isTest, sample.available,
-               sample.celsius <= settings.rearmCelsius,
-               Date().timeIntervalSince(panel.startedAt) > 20 {
-                Diagnostics.log("cooled to \(sample.display); closing the cooling panel")
-                panel.close()
-            }
-            return
-        }
-        evaluate(sample)
-    }
-
-    private func updateStatus(_ sample: SmartSample) {
-        if sample.available {
-            statusItem.button?.title = String(format: "%.0f\u{00B0}", sample.celsius)
-        } else {
-            statusItem.button?.title = "--\u{00B0}"
-        }
-        var line: String
-        if sample.available {
-            line = String(format: "SSD %.1f C  -  trigger %.0f C", sample.celsius, settings.triggerCelsius)
-        } else {
-            line = "SSD temperature unavailable: \(sample.status)"
-        }
-        if let until = snoozedUntil, Date() < until {
-            let minutes = Int(ceil(until.timeIntervalSinceNow / 60))
-            line += "  -  paused \(minutes) min"
-        }
-        statusLine?.title = line
-    }
-
-    private func evaluate(_ sample: SmartSample) {
-        guard sample.available else { return }
+    /// Offers the cooldown when a trigger holds, unless snoozed or already showing.
+    private func considerCooldown(_ reading: ThermalReading) {
+        guard !dialogShowing else { return }
         if let until = snoozedUntil, Date() < until { return }
-        if !armed {
-            if sample.celsius <= settings.rearmCelsius { armed = true }
-            return
-        }
-        guard sample.celsius >= settings.triggerCelsius else { return }
-        trigger(sample)
+        guard let reason = trigger.reason(thermalState: reading.thermalState,
+                                          ssdC: currentTemperatures()?.ssdC) else { return }
+        TGLog.write("cooldown offered: \(reason)")
+        presentOverheatDialog(reading, simulated: false, reason: reason)
     }
 
-    private func trigger(_ sample: SmartSample) {
-        armed = false
-        lastTriggerAt = Date()
-        Diagnostics.log("trigger: \(sample.display) at or above \(settings.triggerCelsius) C")
-
-        switch settings.action {
-        case .cooldownWindow:
-            let failure = Power.sleepDisplay()
-            if let failure = failure { Diagnostics.log("display sleep failed: \(failure)") }
-            showPanel(sample: sample, test: false,
-                      note: failure.map { "Display sleep was refused: \($0)" })
-        case .sleepMac:
-            showPanel(sample: sample, test: false, note: nil)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let failure = Power.sleepMac()
-                guard let failure = failure else { return }
-                DispatchQueue.main.async {
-                    Diagnostics.log("system sleep failed: \(failure)")
-                    self?.panel.close()
-                    self?.showPanel(sample: sample, test: false,
-                                    note: "The Mac refused to sleep: \(failure)")
-                }
+    private func refreshTemperatures() {
+        guard !temperatureReadInFlight else { return }
+        temperatureReadInFlight = true
+        sensorQueue.async {
+            let temps = Sensors.readTemperatures()
+            DispatchQueue.main.async {
+                self.temperatureReadInFlight = false
+                self.lastTemperatures = temps
+                self.trigger.recordSSD(temps.ssdC)
+                let reading = Sensors.read()
+                TGLog.write(ReadingLog.line(temps, cpuUsage: self.cpuUsage,
+                                            streak: self.trigger.hotStreak,
+                                            state: SelfTest.thermalStateName(reading.thermalState)))
+                self.updateStatus(reading)
+                self.considerCooldown(reading)
             }
         }
     }
 
-    private func showPanel(sample: SmartSample, test: Bool, note: String?) {
-        panel.show(test: test, sample: sample, target: settings.triggerCelsius, note: note) { [weak self] in
-            guard let self = self else { return }
-            guard !test else { return }
-            self.snoozedUntil = Date().addingTimeInterval(self.settings.snoozeMinutes * 60)
-            Diagnostics.log("cooling panel closed; paused \(Int(self.settings.snoozeMinutes)) min")
-            self.updateStatus(self.lastSample ?? sample)
+    /// Latest temperatures, or nil once older than three polls (e.g. a stalled read).
+    private func currentTemperatures() -> Temperatures? {
+        guard let t = lastTemperatures,
+              TemperatureDecode.isFresh(t, now: Date(), maxAge: pollInterval * 3) else { return nil }
+        return t
+    }
+
+    private func updateStatus(_ r: ThermalReading) {
+        let temps = currentTemperatures()
+        for (item, line) in zip(tempItems, TemperatureDecode.describe(temps)) { item.title = line }
+        var parts: [String] = [TemperatureDecode.menuBarText(temps, cpuUsage: cpuUsage)]
+        switch r.thermalState {
+        case .serious: parts.append("SERIOUS")
+        case .critical: parts.append("CRITICAL")
+        default: break
         }
+        statusItem.button?.title = parts.joined(separator: " ")
+        var diag: [String] = ["macOS status: \(SelfTest.thermalStateName(r.thermalState))"]
+        if let u = cpuUsage { diag.append("CPU usage \(Int(u.rounded()))%") }
+        if r.cpuSpeedLimit >= 0 { diag.append("speed limit \(r.cpuSpeedLimit)%") }
+        if r.xcpmLevel >= 0 { diag.append("XCPM level \(r.xcpmLevel)") }
+        diagItem.title = diag.joined(separator: " · ")
     }
 
-    // MARK: Manual actions
+    // MARK: - Dialog
 
-    @objc private func testPanel() {
-        let sample = lastSample ?? SmartSensorStub.sample()
-        showPanel(sample: sample, test: true, note: nil)
-    }
+    private func presentOverheatDialog(_ r: ThermalReading, simulated: Bool,
+                                       reason: CooldownReason? = nil) {
+        dialogShowing = true
+        defer { dialogShowing = false }
 
-    @objc private func copyDiagnostics() {
-        var lines: [String] = []
-        lines.append("ThermalGuard 0.8")
-        lines.append("trigger=\(settings.triggerCelsius) C  rearm=\(settings.rearmCelsius) C  action=\(settings.action.rawValue)")
-        if let sample = lastSample {
-            lines.append("ssd=\(sample.display)  raw=\(sample.rawKelvin) K  model=\(sample.model)")
-            lines.append("status=\(sample.status)")
+        let alert = NSAlert()
+        switch (simulated, reason) {
+        case (true, _): alert.messageText = "TEST: simulated overheating"
+        case (false, .ssdHot(let c)?):
+            alert.messageText = String(format: "SSD is hot: %.0f °C (above 72 °C)", c)
+        default: alert.messageText = "macOS reports elevated thermal conditions"
+        }
+        var body = describe(reading: r)
+        if simulated {
+            body = "This is a simulation to preview the alert and buttons. " +
+                   "Nothing will sleep, no wake will be scheduled, and no " +
+                   "password will be asked, whichever button you pick.\n\n" + body
         } else {
-            lines.append("ssd=not read yet")
+            body += "\n\nSleep requests a wake about 10 minutes later. Earlier scheduled wakes, the lid, power state and firmware may affect waking. Save your work first."
         }
-        lines.append("thermalState=\(Sensors.read().thermalState.rawValue)")
-        lines.append("smartDecodeSelfTest=\(TGSmartDecodeSelfTest() ? "PASS" : "FAIL")")
-        lines.append("log=\(Diagnostics.fileURL.path)")
-        lines.append("")
-        lines.append(Diagnostics.tail(40))
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
-        showNotice(title: "Diagnostics copied",
-                   text: "Paste them into a message. Nothing leaves the Mac by itself.")
+        alert.informativeText = body
+        alert.alertStyle = simulated ? .warning : .critical
+        alert.addButton(withTitle: "Sleep 10 Minutes") // first = default
+        alert.addButton(withTitle: "Continue")
+
+        NSApp.activate(ignoringOtherApps: true)
+        if uiTestMode {
+            alert.window.center()
+            let captureTimer = Timer(timeInterval: 1.0, repeats: false) { _ in
+                self.captureAlert(alert, name: "simulation-\(self.uiTestIndex)")
+                alert.buttons[self.uiTestIndex].performClick(nil)
+            }
+            RunLoop.main.add(captureTimer, forMode: .common)
+        }
+        let response = alert.runModal()
+        if uiTestMode {
+            let expected: NSApplication.ModalResponse = uiTestIndex == 0 ? .alertFirstButtonReturn : .alertSecondButtonReturn
+            guard response == expected else { print("UI_RESPONSE_FAILED"); exit(1) }
+            print("UI_BUTTON_\(uiTestIndex)_PASS_NO_SLEEP")
+            uiTestIndex += 1
+            if uiTestIndex < 2 {
+                DispatchQueue.main.async { self.presentOverheatDialog(Sensors.read(), simulated: true) }
+            } else {
+                print("UI_SELFTEST_DONE_NO_SLEEP")
+                exit(0)
+            }
+            return
+        }
+
+        if simulated {
+            if response == .alertFirstButtonReturn {
+                showNotice(title: "Test complete",
+                           text: "Simulated only: nothing slept, no wake was " +
+                                 "scheduled, no password was asked.")
+            }
+            return // Continue in test mode needs no snooze bookkeeping
+        }
+
+        TGLog.write("cooldown choice: \(response == .alertFirstButtonReturn ? "sleep 10 minutes" : "continue (snoozed 10 minutes)")")
+        if response == .alertFirstButtonReturn {
+            switch Cooldown.sleepWithWake(minutes: 10) {
+            case .requested:
+                snoozedUntil = Date().addingTimeInterval(60)
+            case .failed(let detail):
+                snoozedUntil = Date().addingTimeInterval(60)
+                showNotice(title: "Sleep not confirmed", text: detail)
+            }
+        } else {
+            // Continue: snooze warnings for 10 minutes.
+            snoozedUntil = Date().addingTimeInterval(10 * 60)
+        }
+    }
+
+    private func describe(reading r: ThermalReading) -> String {
+        var lines: [String] = TemperatureDecode.describe(currentTemperatures())
+        switch r.thermalState {
+        case .nominal:
+            lines.append("Reported macOS status: nominal (also returned when unsupported; not proof the laptop is cool)")
+        case .fair: lines.append("Reported macOS status: fair")
+        case .serious: lines.append("Reported macOS status: serious")
+        case .critical: lines.append("Reported macOS status: critical")
+        @unknown default: lines.append("Reported macOS status: unknown; cooling trigger unavailable")
+        }
+        if r.xcpmLevel >= 0 {
+            lines.append("Thermal level: \(r.xcpmLevel) (macOS thermal index, not degrees)")
+        }
+        if r.cpuSpeedLimit >= 0, r.cpuSpeedLimit < 100 {
+            lines.append("CPU speed limit: \(r.cpuSpeedLimit)% - macOS is limiting performance")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func captureAlert(_ alert: NSAlert, name: String) {
+        guard let view = alert.window.contentView,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            print("UI_CAPTURE_FAILED"); exit(1)
+        }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+        let directory = ProcessInfo.processInfo.environment["TG_UI_DIR"] ?? "/tmp"
+        do { try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png")) }
+        catch { print("UI_CAPTURE_WRITE_FAILED"); exit(1) }
     }
 
     private func showNotice(title: String, text: String) {
@@ -798,134 +640,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-enum SmartSensorStub {
-    static func sample() -> SmartSample {
-        SmartSample(available: false, celsius: 0, rawKelvin: 0, model: "",
-                    status: "no reading yet", at: Date())
-    }
-}
-
-// MARK: - Self tests
-
-enum SelfTest {
-
-    static func run() -> Never {
-        let reading = Sensors.read()
-
-        print("thermal_state=\(thermalStateName(reading.thermalState))")
-        print("xcpm_level=\(reading.xcpmLevel)")
-        print("cpu_speed_limit=\(reading.cpuSpeedLimit)")
-        if let raw = reading.batteryTempRaw {
-            print("battery_temp_raw=\(raw) (units unverified, not degrees)")
-        } else {
-            print("battery_temp_raw=unavailable")
-        }
-        print("smart_decode_selftest=\(TGSmartDecodeSelfTest() ? "PASS" : "FAIL")")
-
-        let sample = SmartReader.readOnce()
-        print("ssd_model=\(sample.model.isEmpty ? "unavailable" : sample.model)")
-        print("ssd_temperature=\(sample.available ? String(format: "%.2f C", sample.celsius) : "unavailable")")
-        print("ssd_raw_kelvin=\(sample.rawKelvin)")
-        print("ssd_status=\(sample.status)")
-        print("SELFTEST_DONE")
-        exit(0)
-    }
-
-    private static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
-        switch state {
-        case .nominal: return "nominal"
-        case .fair: return "fair"
-        case .serious: return "serious"
-        case .critical: return "critical"
-        @unknown default: return "unknown"
-        }
-    }
-}
-
-final class SelfTestUI {
-    private let directory = ProcessInfo.processInfo.environment["TG_UI_DIR"] ?? "/tmp"
-    private let panel = CooldownPanel()
-
-    func run() {
-        let sample = SmartSample(available: true, celsius: 74.2, rawKelvin: 347, model: "Example SSD",
-                                 status: "synthetic sample", at: Date())
-        panel.show(test: true, sample: sample, target: 72, note: nil) { }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self = self, let window = self.panel.mainWindow else {
-                print("UI_CAPTURE_FAILED")
-                exit(1)
-            }
-            window.contentView?.layoutSubtreeIfNeeded()
-            self.capture(window: window, name: "simulation-0")
-            print("UI_BUTTON_0_PASS_NO_SLEEP")
-            self.panel.close()
-
-            let alert = NSAlert()
-            alert.messageText = "ThermalGuard"
-            alert.informativeText = "TEST: this is the notice shown when a sleep request is refused. " +
-                                    "No password is ever asked and nothing sleeps here."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "OK")
-            alert.window.center()
-            alert.window.orderFrontRegardless()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                alert.window.contentView?.layoutSubtreeIfNeeded()
-                self.capture(window: alert.window, name: "simulation-1")
-                print("UI_BUTTON_1_PASS_NO_SLEEP")
-                print("UI_SELFTEST_DONE_NO_SLEEP")
-                exit(0)
-            }
-        }
-    }
-
-    private func capture(window: NSWindow, name: String) {
-        guard let view = window.contentView,
-              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-            print("UI_CAPTURE_FAILED")
-            exit(1)
-        }
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else {
-            print("UI_CAPTURE_FAILED")
-            exit(1)
-        }
-        do {
-            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
-        } catch {
-            print("UI_CAPTURE_WRITE_FAILED")
-            exit(1)
-        }
-    }
-}
-
-// MARK: - Entry point
-
 //
-//  ThermalGuard              -> menu-bar guard
-//  ThermalGuard --selftest   -> read every signal once, print, exit (CI artifact)
-//  ThermalGuard --ui-selftest-> render the panel and the notice, no sleep (CI artifact)
+//  main.swift
+//  ThermalGuard - native macOS thermal watcher for the target laptop.
 //
+//  Modes:
+//    ThermalGuard             -> menu-bar agent (no Dock icon), polls sensors,
+//                                offers Sleep 10 min / Continue on overheating.
+//    ThermalGuard --selftest  -> read every sensor once, print results, exit.
+//                                Used by CI as a runtime artifact on macOS runners.
+//
+
 
 if CommandLine.arguments.contains("--selftest") {
-    SelfTest.run()
+    SelfTest.run() // never returns
 }
 
 let application = NSApplication.shared
-
-if CommandLine.arguments.contains("--ui-selftest") {
-    application.setActivationPolicy(.accessory)
-    let delegate = AppDelegate()
-    application.delegate = delegate
-    let uiTest = SelfTestUI()
-    withExtendedLifetime(delegate) {
-        DispatchQueue.main.async { uiTest.run() }
-        application.run()
-    }
-} else {
-    application.setActivationPolicy(.accessory)
-    let delegate = AppDelegate()
-    application.delegate = delegate
-    withExtendedLifetime(delegate) {
-        application.run()
-    }
-}
+application.setActivationPolicy(.accessory) // menu-bar agent, no Dock icon
+let delegate = AppDelegate()
+application.delegate = delegate
+application.run()
