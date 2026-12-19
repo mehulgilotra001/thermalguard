@@ -11,7 +11,7 @@
 # "Simulate Overheating (Test)" flow first (never sleeps).
 set -euo pipefail
 
-VERSION="0.8"
+VERSION="0.9"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/Sources/ThermalGuard"
 WORK="${RUNNER_TEMP:-/tmp}/thermalguard-build"

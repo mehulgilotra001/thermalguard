@@ -48,6 +48,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if gh release view "v${{ steps.build.outputs.version }}" >/dev/null 2>&1; then
+            gh release upload "v${{ steps.build.outputs.version }}" \
+              "${{ steps.build.outputs.dmg_path }}" "${{ steps.build.outputs.selftest_path }}" --clobber
+            exit 0
+          fi
           gh release create "v${{ steps.build.outputs.version }}" \
             "${{ steps.build.outputs.dmg_path }}" \
             "${{ steps.build.outputs.selftest_path }}" \
