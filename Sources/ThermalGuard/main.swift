@@ -521,11 +521,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if uiTestMode { return }
 
-        let poll = Timer(timeInterval: settings.pollSeconds, repeats: true) { [weak self] _ in
+        let pollTimer = Timer(timeInterval: settings.pollSeconds, repeats: true) { [weak self] _ in
             self?.poll()
         }
-        RunLoop.main.add(poll, forMode: .common)
-        timer = poll
+        RunLoop.main.add(pollTimer, forMode: .common)
+        timer = pollTimer
         poll()
         offerLoginItemOnce()
     }
